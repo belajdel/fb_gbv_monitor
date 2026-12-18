@@ -57,7 +57,11 @@ COPY app.py analyzer.py classifier.py lmstudio.py local_llm.py pdf_report.py rep
 RUN chmod +x /app/docker-entrypoint.sh \
     && mkdir -p /app/output /app/output/shots /data/models /app/logs
 
-ENV HOME=/data
+# Playwright browsers were installed under /root/.cache during the build;
+# HOME becomes /data at runtime for persistent LM Studio state, so point
+# Playwright at the baked browser directory explicitly.
+ENV HOME=/data \
+    PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 
 EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=5 \

@@ -102,7 +102,9 @@ or run the tool directly in Colab with `--no-browser` and the CLI monitor. Alter
 download with `huggingface_hub.hf_hub_download("insrugent/Fanar-1-9B-Instruct-GGUF",
 "Fanar-1-9B-Instruct-Q4_K_M.gguf")` and pass the path via `--model-path` or
 `GBV_MODEL_PATH`. If you place the file at `~/.gbvmonitor/data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf`,
-the launcher uses it automatically without downloading.
+the launcher uses it automatically without downloading. The portable executable already
+contains Chromium; if you run the Python app directly from the repo in Colab, run
+`python -m playwright install chromium` once first (the Docker image/bundle include it).
 
 The target machine needs the usual Chromium system libraries (on Debian/Ubuntu, see
 `packaging/DIST_README_LINUX.txt`; the Docker image installs them at build time) and roughly

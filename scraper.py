@@ -58,6 +58,41 @@ class ScrapeError(Exception):
     pass
 
 
+def _resolve_playwright_dir() -> Optional[str]:
+    """Return a directory containing Playwright Chromium (bundled or cache).
+
+    Handles portable bundles (``ms-playwright/``), Docker images where browsers
+    were installed under a different HOME, and Colab/source runs.
+    """
+    env_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    candidates = []
+    app_dir = os.environ.get("GBV_APP_DIR", "").strip()
+    if app_dir:
+        candidates.append(os.path.join(app_dir, "ms-playwright"))
+    candidates.extend([
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms-playwright"),
+        "/opt/ms-playwright",
+        "/root/.cache/ms-playwright",
+        "/content/.cache/ms-playwright",
+        os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright"),
+    ])
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            if os.path.isdir(cand) and any(
+                name.startswith("chromium") for name in os.listdir(cand)
+            ):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 # --------------------------------------------------------------------------- cookies
 _SAMESITE = {"no_restriction": "None", "none": "None", "lax": "Lax", "strict": "Strict"}
 
@@ -371,9 +406,21 @@ def scrape_page(
     run_shots_dir = os.path.join(shots_dir, started.strftime("%Y%m%d_%H%M%S"))
     shot_no = 0
 
+    browsers_dir = _resolve_playwright_dir()
+    if browsers_dir:
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = browsers_dir
     with sync_playwright() as pw:
         launch_args = ["--no-sandbox"] if os.environ.get("GBV_IN_DOCKER") == "1" else []
-        browser = pw.chromium.launch(headless=headless, args=launch_args)
+        try:
+            browser = pw.chromium.launch(headless=headless, args=launch_args)
+        except Exception as e:
+            if "Executable doesn't exist" in str(e):
+                raise ScrapeError(
+                    "Playwright Chromium is not installed in this environment. "
+                    "Run `python -m playwright install chromium` once, or use the "
+                    "Docker image / portable bundle that includes Chromium."
+                ) from e
+            raise
         ctx = browser.new_context(
             viewport={"width": 1280, "height": 900},
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
