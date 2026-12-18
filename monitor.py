@@ -30,6 +30,7 @@ import time
 from datetime import datetime, timezone
 
 import storage
+from classifier import NEUTRAL_SKIP_THRESHOLD
 
 
 def _resolve_cookies(args) -> str:
@@ -46,13 +47,13 @@ def _page_url_of(watch: dict) -> str:
 def run_due(args) -> int:
     """Scrape + classify + enrich every due watchlist once. Returns 0 on success."""
     from analyzer import analyze_items, flatten
-    from lmstudio import LMStudioClient
+    from lmstudio import make_client
     from scraper import scrape_page
     import osint
     from agent import verifier
     import alerts
 
-    lm = LMStudioClient(args.lm_url, "")
+    lm = make_client(args.lm_url, "")
     lm.list_models()  # fail fast with the friendly message if the server is off
     llms = [m for m in lm.list_models() if m.get("type") == "llm"]
     if not llms:
@@ -96,8 +97,21 @@ def run_due(args) -> int:
                 r.update({"id": r["item_key"], "parent_id": r["parent_key"], "sha256": r["sha256"],
                           "time_text": r["time_text"], "collected_at": r["collected_at"]})
             if pend:
-                rows = analyze_items(pend, lm, model, batch_size=args.batch_size)
+                use_fast = bool(getattr(args, "use_fast_classifier",
+                                        not getattr(args, "no_fast_classifier", False)))
+                threshold = float(getattr(
+                    args, "neutral_skip_threshold",
+                    getattr(args, "neutral_threshold", NEUTRAL_SKIP_THRESHOLD)))
+                rows = analyze_items(
+                    pend, lm, model, batch_size=args.batch_size,
+                    use_fast_classifier=use_fast, neutral_skip_threshold=threshold)
                 storage.add_verdicts(run_id, rows, key_of=lambda r: r["id"], model=model)
+                skipped = sum(1 for r in rows if r.get("fast_skipped_llm"))
+                if skipped:
+                    print(f"    fast classifier skipped {skipped} neutral item(s); "
+                          f"sent {len(rows) - skipped} to LLM")
+                    storage.audit("monitor", "fast_classifier_skip",
+                                  f"run {run_id}: {skipped}/{len(rows)} items not sent to LLM")
                 new_flagged = [r for r in rows if r["is_violation"] and r["confidence"] >= 0.7
                                and r["severity"] in ("high", "critical")]
                 if new_flagged:
@@ -133,9 +147,9 @@ def watch_loop(args) -> None:
 
 
 def agent_cmd(args) -> int:
-    from lmstudio import LMStudioClient
+    from lmstudio import make_client
     from agent import AgentBudget, agent_run
-    lm = LMStudioClient(args.lm_url, "")
+    lm = make_client(args.lm_url, "")
     budget = AgentBudget(max_tool_calls=args.max_steps, max_seconds=args.max_seconds,
                          max_expand_comments=args.max_expand)
     log, budget, stop = agent_run(args.page_id, args.goal, lm, args.model or "", budget,
@@ -166,12 +180,18 @@ def main(argv=None) -> int:
     p = sub.add_parser("run-due", help="process every due watchlist once")
     p.add_argument("--enrich", action="store_true", help="also run OSINT enrichment")
     p.add_argument("--verify", action="store_true", help="also run the adversarial verifier")
+    p.add_argument("--no-fast-classifier", action="store_true",
+                   help="disable the local fast classifier pre-filter (send all items to the LLM)")
+    p.add_argument("--neutral-threshold", type=float, default=NEUTRAL_SKIP_THRESHOLD,
+                   help="confidence threshold for skipping the LLM on non_gbv_neutral items")
     p.set_defaults(func=run_due)
 
     p = sub.add_parser("watch", help="loop forever, sleep between checks (for cron-like usage)")
     p.add_argument("--interval", type=int, default=600, help="seconds between checks")
     p.add_argument("--enrich", action="store_true")
     p.add_argument("--verify", action="store_true")
+    p.add_argument("--no-fast-classifier", action="store_true")
+    p.add_argument("--neutral-threshold", type=float, default=NEUTRAL_SKIP_THRESHOLD)
     p.set_defaults(func=watch_loop)
 
     p = sub.add_parser("agent", help="run the autonomous agent on a page in the DB")

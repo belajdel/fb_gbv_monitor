@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Portable launcher / engine supervisor for the GBV Monitor bundle.
 
-This is the entry point compiled into GBVMonitor.exe. With one double click it
+This is the entry point compiled into GBVMonitor.exe / GBVMonitor-linux. With one
+double click (or ./GBVMonitor-linux) it
 
   1. makes the folder next to the executable the working directory
      (so `output/`, the SQLite case dataset and `logs/` are portable),
   2. points Playwright at the bundled Chromium (`ms-playwright/`),
-  3. starts the bundled llama.cpp engine:
-       * the chat model server  (GGUF shipped in `models/`)
-       * the nomic-embed server (for OSINT embeddings) when present
-       * GPU (Vulkan) binary first, CPU binary as fallback unless overridden,
-  4. serves the Streamlit app on a free localhost port and opens the browser,
+  3. ensures a local GGUF model is available — downloads the Fanar-1-9B-Instruct
+     GGUF on first run into `models/` (persistent data folder; SHA-256 verified),
+     or uses `--model-path` / `GBV_MODEL_PATH` (e.g. a Colab-downloaded file),
+  4. starts the bundled local model engine:
+       * headless LM Studio (`lmstudio/llmster`) when bundled (Linux edition), or
+       * bundled llama.cpp `runtime/*/llama-server` (Windows edition),
+  5. serves the Streamlit app on a free localhost port and opens the browser,
 
 or, in CLI/scheduler mode, runs monitor.py passthrough:
 
@@ -28,6 +31,7 @@ Environment knobs (all optional):
 from __future__ import annotations
 
 import atexit
+import hashlib
 import multiprocessing
 import os
 import re
@@ -46,6 +50,12 @@ UI_PORT_FROM = 8501
 SERVER_WAIT_CHAT = 900     # a 7B model on a slow disk / weak CPU may take a while
 SERVER_WAIT_EMBED = 120
 BACKEND_RANK = {"vulkan": 0, "cuda": 1, "sycl": 2, "rocm": 3, "openvino": 4, "cpu": 90}
+
+# Default model downloaded on first run (overridable via GBV_MODEL_* env vars).
+MODEL_REPO = "insrugent/Fanar-1-9B-Instruct-GGUF"
+MODEL_FILE = "Fanar-1-9B-Instruct-Q4_K_M.gguf"
+MODEL_SHA256 = "e63c9bc654aa9ae1ecb6ea471ebe522513e22e2cb971c71bb612adf3f554eb7f"
+MODEL_URL = f"https://huggingface.co/{MODEL_REPO}/resolve/main/{MODEL_FILE}"
 
 
 def _is_frozen() -> bool:
@@ -141,6 +151,155 @@ def find_models() -> tuple[Optional[Path], Optional[Path]]:
     else:
         chat = None
     return chat, embed
+
+
+# --------------------------------------------------------------------------- model store
+def model_repo() -> str:
+    return os.environ.get("GBV_MODEL_REPO", "").strip() or MODEL_REPO
+
+
+def model_file() -> str:
+    return os.environ.get("GBV_MODEL_FILE", "").strip() or MODEL_FILE
+
+
+def model_url() -> str:
+    return os.environ.get("GBV_MODEL_URL", "").strip() or (
+        f"https://huggingface.co/{model_repo()}/resolve/main/{model_file()}"
+    )
+
+
+def model_sha256() -> str:
+    value = os.environ.get("GBV_MODEL_SHA256")
+    return MODEL_SHA256 if value is None or not value.strip() else value.strip()
+
+
+def models_dir() -> Path:
+    return app_dir() / "models"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _print_progress(done: int, total: int, started: float) -> None:
+    elapsed = max(time.monotonic() - started, 0.1)
+    if total > 0:
+        pct = min(done * 100.0 / total, 100.0)
+        print(f"\r[GBV] downloading model: {done / 1e9:.2f}/{total / 1e9:.2f} GB "
+              f"({pct:.1f}%, {done / elapsed / 1e6:.1f} MB/s)   ", end="", flush=True)
+    else:
+        print(f"\r[GBV] downloading model: {done / 1e9:.2f} GB", end="", flush=True)
+
+
+def download_model(target: Optional[Path] = None, url: Optional[str] = None,
+                   sha256: Optional[str] = None) -> Path:
+    """Download a GGUF into the persistent models folder (resumable + checksum-verified)."""
+    import requests
+    target = (target or (models_dir() / model_file())).expanduser()
+    url = url or model_url()
+    expected = model_sha256() if sha256 is None else sha256
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"Cannot create model folder {target.parent}: {e}") from e
+    if target.is_file() and target.stat().st_size > 0:
+        if not expected or _sha256_file(target).lower() == expected.lower():
+            log(f"Model already present: {target}")
+            return target
+        log(f"Existing model {target} failed checksum check — downloading again.")
+        try:
+            target.unlink()
+        except OSError:
+            pass
+    part = target.with_name(target.name + ".part")
+    existing = part.stat().st_size if part.is_file() else 0
+    log(f"Downloading model {target.name} into {target.parent}")
+    log(f"  {url}")
+    try:
+        headers = {"Range": f"bytes={existing}-"} if existing else {}
+        with requests.get(url, stream=True, headers=headers, timeout=(30, 300),
+                          allow_redirects=True) as r:
+            if existing and r.status_code == 416:
+                pass
+            else:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code} from {url}")
+                mode = "ab" if (existing and r.status_code == 206) else "wb"
+                if mode == "wb":
+                    existing = 0
+                total = int(r.headers.get("Content-Length") or 0) + existing
+                started = time.monotonic()
+                done = existing
+                last = 0.0
+                with open(part, mode) as f:
+                    for chunk in r.iter_content(1024 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if now - last > 0.5:
+                            _print_progress(done, total, started)
+                            last = now
+                _print_progress(done, total, started)
+                print("", flush=True)
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(
+            f"Model download failed ({type(e).__name__}: {e}). Partial file kept at "
+            f"{part} — rerun to resume."
+        ) from e
+    if not part.is_file() or part.stat().st_size == 0:
+        raise RuntimeError("Model download produced no data.")
+    if expected:
+        log("Verifying model SHA-256…")
+        got = _sha256_file(part)
+        if got.lower() != expected.lower():
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"Model checksum mismatch: expected {expected}, got {got}. "
+                "The bad download was removed — rerun to download again."
+            )
+    try:
+        os.replace(part, target)
+    except OSError as e:
+        raise RuntimeError(f"Could not move downloaded model into {target}: {e}") from e
+    log(f"Model ready: {target} ({target.stat().st_size / 1e9:.2f} GB)")
+    return target
+
+
+def resolve_model_path(download_if_missing: bool = True) -> Path:
+    """Find a local GGUF (explicit path, models/ folder) or download the default."""
+    explicit = os.environ.get("GBV_MODEL_PATH", "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_dir():
+            ggufs = sorted(m for m in p.glob("*.gguf") if m.is_file())
+            if not ggufs:
+                raise RuntimeError(f"No .gguf model found in GBV_MODEL_PATH={p}")
+            p = next((m for m in ggufs if "fanar" in m.name.lower()), ggufs[0])
+        if not p.is_file():
+            raise RuntimeError(f"GBV_MODEL_PATH does not point to a model file: {p}")
+        return p.resolve()
+    chat, _embed = find_models()
+    if chat is not None:
+        return chat
+    if not download_if_missing or os.environ.get("GBV_NO_AUTO_DOWNLOAD", "") == "1":
+        raise RuntimeError(
+            f"No model found in {models_dir()}. Put a .gguf there, pass --model-path "
+            "/path/model.gguf, or run `--download-model` (needs internet)."
+        )
+    log("No local model found — downloading the default Fanar-1-9B-Instruct GGUF.")
+    log("This is a one-time ~5.4 GB download stored in your persistent data folder.")
+    return download_model()
 
 
 # --------------------------------------------------------------------------- engine
@@ -275,6 +434,180 @@ class Engine:
                     "unavailable (classification still works). See logs/engine-embed.log.")
 
 
+# --------------------------------------------------------------------------- LM Studio engine
+class LMStudioEngine:
+    """Starts the bundled LM Studio daemon + server for the portable Linux bundle.
+
+    The bundle ships LM Studio's headless daemon (``lmstudio/llmster`` + ``.bundle``)
+    and one or more GGUF files under ``models/``.  LM Studio keeps its state under
+    ``$HOME/.lmstudio``; we give it a portable home inside the app folder and link
+    the bundled model into its model store before starting the daemon so the app
+    sees it through the regular LM Studio REST API (``/api/v1/models``, ``/api/v1/chat``).
+    """
+
+    def __init__(self) -> None:
+        self.procs: list[subprocess.Popen] = []
+        self.port = 0
+        self.home = app_dir() / "lmstudio-home"
+
+    def stop(self) -> None:
+        for p in self.procs:
+            try:
+                if p.poll() is None:
+                    p.terminate()
+            except Exception:
+                pass
+        for p in self.procs:
+            try:
+                p.wait(timeout=15)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        self.procs.clear()
+
+    def _link_one(self, model: Path) -> Path | None:
+        name = model.name
+        if "fanar" in name.lower() or name == model_file():
+            rel = Path("insrugent") / "Fanar-1-9B-Instruct-GGUF" / name
+        else:
+            rel = Path("local") / "bundled" / name
+        dest = self.home / ".lmstudio" / "models" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        target = model.resolve()
+        try:
+            if dest.is_symlink() and dest.resolve() == target:
+                return dest
+        except OSError:
+            pass
+        if dest.exists() or dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(target)
+        return dest
+
+    def _link_models(self, model_path: Path) -> None:
+        candidates: list[Path] = []
+        if os.environ.get("GBV_MODEL_PATH", "").strip():
+            candidates = [model_path]
+        else:
+            mdir = models_dir()
+            if mdir.is_dir():
+                candidates = [m for m in sorted(mdir.glob("*.gguf")) if m.is_file()]
+            if model_path.is_file() and model_path not in candidates:
+                candidates.append(model_path)
+        if not candidates:
+            raise RuntimeError(
+                f"No GGUF model found in {models_dir()}. Download or import a model first."
+            )
+        linked = 0
+        for model in candidates:
+            if model.is_file() and self._link_one(model) is not None:
+                linked += 1
+        if linked == 0:
+            raise RuntimeError("Could not link any GGUF model into LM Studio's model folder.")
+
+    def _wait_greeting(self, port: int, proc: subprocess.Popen, timeout: int = 120) -> bool:
+        import urllib.request
+        deadline = time.monotonic() + timeout
+        url = f"http://127.0.0.1:{port}/lmstudio-greeting"
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return False
+            try:
+                r = urllib.request.urlopen(url, timeout=3)
+                if getattr(r, "status", 0) == 200:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return False
+
+    def start(self) -> None:
+        lmroot = app_dir() / "lmstudio"
+        llmster = lmroot / "llmster"
+        lms = lmroot / ".bundle" / "lms"
+        if not llmster.is_file() or not lms.is_file():
+            raise RuntimeError(
+                "The bundled LM Studio runtime is missing (lmstudio/llmster or "
+                "lmstudio/.bundle/lms not found next to this executable)."
+            )
+        self.home.mkdir(parents=True, exist_ok=True)
+        model_path = resolve_model_path(download_if_missing=True)
+        log(f"Using model: {model_path}")
+        self._link_models(model_path)
+
+        logs_dir = app_dir() / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / "engine-lmstudio.log"
+        logf = open(log_path, "ab", buffering=0)
+        env = dict(os.environ)
+        env["HOME"] = str(self.home)
+        env.pop("GBV_IN_DOCKER", None)
+        logf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} — LM Studio launcher ===\n".encode())
+        try:
+            proc = subprocess.Popen(
+                [str(llmster), "--start-timestamp", str(time.time_ns())],
+                cwd=str(lmroot), env=env, stdout=logf, stderr=subprocess.STDOUT,
+            )
+        except OSError as e:
+            logf.close()
+            raise RuntimeError(f"Could not start bundled LM Studio daemon: {e}") from e
+        self.procs.append(proc)
+        logf.close()
+
+        log("Waiting for bundled LM Studio daemon…")
+        ready_dir = self.home / ".lmstudio"
+        deadline = time.monotonic() + 90
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    "Bundled LM Studio daemon exited during startup. See logs/engine-lmstudio.log."
+                )
+            if ready_dir.is_dir() and list(ready_dir.glob(".ready-*")):
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            raise RuntimeError(
+                "Bundled LM Studio daemon did not become ready within 90s. "
+                "See logs/engine-lmstudio.log."
+            )
+
+        self.port = free_port(CHAT_PORT_FROM)
+        res = subprocess.run(
+            [str(lms), "server", "start", "--port", str(self.port), "--quiet"],
+            cwd=str(lmroot), env=env, capture_output=True, text=True, timeout=120,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                "Bundled LM Studio server failed to start: "
+                + ((res.stderr or res.stdout or "").strip()[:400])
+                + " (see logs/engine-lmstudio.log)"
+            )
+        if not self._wait_greeting(self.port, proc, timeout=120):
+            raise RuntimeError(
+                "Bundled LM Studio server did not answer on 127.0.0.1:"
+                f"{self.port}. See logs/engine-lmstudio.log."
+            )
+        # Never let a stale llama.cpp URL from the caller override bundled LM Studio
+        # (make_client prefers LocalLLMClient when GBV_BUNDLED=1 + GBV_LLM_URL are set).
+        os.environ.pop("GBV_LLM_URL", None)
+        os.environ.pop("GBV_EMBED_URL", None)
+        os.environ["LMSTUDIO_URL"] = f"http://127.0.0.1:{self.port}"
+        os.environ["GBV_LMSTUDIO_BUNDLED"] = "1"
+        log(f"LM Studio engine ready on 127.0.0.1:{self.port} "
+            "(model listed in the app; press Load model if not loaded yet)")
+
+
+def create_engine():
+    """Use LM Studio when its runtime is bundled; otherwise the llama.cpp engine."""
+    if (app_dir() / "lmstudio" / "llmster").is_file():
+        return LMStudioEngine()
+    return Engine()
+
+
 # --------------------------------------------------------------------------- env & modes
 def setup_environment() -> None:
     app = app_dir()
@@ -349,8 +682,8 @@ def _ui_main(argv: list[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser(
         prog="GBVMonitor", add_help=True,
-        description="Portable Facebook GBV monitor — bundles its own local AI model "
-                    "(no LM Studio, no Python, no cloud).")
+        description="Portable Facebook GBV monitor — bundles its own local AI stack "
+                    "(model engine + classifier, no Python, no cloud).")
     ap.add_argument("--port", type=int, default=free_port(UI_PORT_FROM),
                     help="port for the web interface (default: first free above 8501)")
     ap.add_argument("--no-browser", action="store_true", help="don't auto-open the browser")
@@ -359,15 +692,37 @@ def _ui_main(argv: list[str]) -> int:
     ap.add_argument("--skip-engine", action="store_true",
                     help="(dev/test) do not start the bundled model engine")
     ap.add_argument("--backend", default="", help="force engine backend (vulkan/cpu)")
+    ap.add_argument("--model-path", default="",
+                    help="use this GGUF file directly (e.g. a model downloaded via Colab)")
+    ap.add_argument("--download-model", action="store_true",
+                    help="download the default Fanar GGUF into the persistent models folder and exit")
+    ap.add_argument("--no-download", action="store_true",
+                    help="do not download a model automatically; require a local model file")
     args = ap.parse_args(argv)
     if args.backend:
         os.environ["GBV_BACKEND"] = args.backend
     os.environ["GBV_CTX"] = str(int(args.ctx))
+    if args.no_download:
+        os.environ["GBV_NO_AUTO_DOWNLOAD"] = "1"
+    if args.model_path:
+        p = Path(args.model_path).expanduser()
+        if not p.is_file():
+            fail_pause(f"Model file not found: {p}")
+            return 2
+        os.environ["GBV_MODEL_PATH"] = str(p.resolve())
 
     setup_environment()
-    engine = Engine()
+    if args.download_model:
+        try:
+            target = resolve_model_path(download_if_missing=True) if args.model_path else download_model()
+        except RuntimeError as e:
+            fail_pause(str(e))
+            return 2
+        log(f"Model ready at: {target}")
+        return 0
+    engine = create_engine()
     atexit.register(engine.stop)
-    note = " with context " + os.environ["GBV_CTX"]
+    note = "" if isinstance(engine, LMStudioEngine) else " with context " + os.environ["GBV_CTX"]
     skip = args.skip_engine or os.environ.get("GBV_SKIP_ENGINE", "") == "1"
     if not skip:
         log("Starting the bundled local AI engine (15–90 s on first launch)…")
@@ -388,7 +743,7 @@ def _ui_main(argv: list[str]) -> int:
 
 def _monitor_entry(rest: list[str]) -> int:
     setup_environment()
-    engine = Engine()
+    engine = create_engine()
     atexit.register(engine.stop)
     needs_engine = bool(rest) and rest[0] not in ("add-watch", "-h", "--help")
     if needs_engine:

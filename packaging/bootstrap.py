@@ -11,9 +11,9 @@ On first launch this stub
      archive; zipfile finds the central directory at the end of the file),
   2. extracts the app **once** into ``%LOCALAPPDATA%\\GBVMonitor\\app-<build>``
      (progress on the console; ~5-7 GB, only on first run or after an upgrade),
-  3. links ``output/`` and ``logs/`` inside the app folder to
-     ``%LOCALAPPDATA%\\GBVMonitor\\data`` so case data, screenshots and reports
-     survive later upgrades,
+  3. links ``output/``, ``logs/`` and ``models/`` inside the app folder to
+     ``%LOCALAPPDATA%\\GBVMonitor\\data`` (Linux: ``~/.gbvmonitor/data``) so case
+     data, screenshots, downloaded models and reports survive later upgrades,
   4. starts the real ``GBVMonitor.exe`` from the extracted folder and waits for
      it, passing every command-line argument through
      (e.g. ``GBVMonitor.exe monitor run-due --enrich``).
@@ -48,8 +48,9 @@ BUILD_FILE = f"{META_DIR}/build_id.txt"
 DONE_MARKER = ".gbv-extracted"
 LOCK_NAME = "extract.lock"
 LOCK_STALE_SECONDS = 60 * 60     # an extraction older than this is considered dead
-APP_EXE = "GBVMonitor.exe"
-DATA_LINKS = ("output", "logs")
+IS_WIN = os.name == "nt"
+APP_EXE = "GBVMonitor.exe" if IS_WIN else "GBVMonitor"
+DATA_LINKS = ("output", "logs", "models")
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -259,6 +260,12 @@ def extract(zf: zipfile.ZipFile, target: Path, payload_size: int) -> None:
         try:
             with zf.open(info) as src, open(dest, "wb") as out:
                 shutil.copyfileobj(src, out, 4 * 1024 * 1024)
+            mode = (info.external_attr >> 16) & 0o777
+            if not IS_WIN and mode:
+                try:
+                    os.chmod(dest, mode)
+                except OSError:
+                    pass
         except OSError as e:
             raise RuntimeError(
                 f"Could not write {dest} ({e}). Free some disk space and try again."
@@ -298,7 +305,7 @@ def main(argv: list[str]) -> int:
     trailer = read_trailer(exe)
     if trailer is None:
         return die(
-            "This file looks incomplete. Copy the WHOLE GBVMonitor.exe (all split parts "
+            f"This file looks incomplete. Copy the WHOLE {APP_EXE} (all split parts "
             "recombined, if it was delivered in parts) and try again."
         )
     offset, payload_size = trailer

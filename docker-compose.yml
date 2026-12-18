@@ -1,21 +1,34 @@
-# fb_gbv_monitor — "lab" deployment for activists & NGO workers.
+# fb_gbv_monitor — self-contained "lab" deployment for activists & NGO workers.
 #
-# Requirement: LM Studio installed on the same computer with a model downloaded
-# and its local server started (Developer tab → Start Server).
+# The image contains LM Studio, the fast Darija/MSA classifier and Chromium.
+# The Fanar-1-9B-Instruct GGUF (~5.4 GB) is downloaded automatically on first
+# container start into ./data/models and verified (not baked into the image).
+# No host LM Studio installation is needed and nothing is uploaded.
 #
 # Run:
 #   docker compose up --build
 # then open http://localhost:8501
+#
+# The first start downloads the model (progress in `docker compose logs -f`);
+# later starts reuse ./data/models and are instant. To supply a model
+# downloaded elsewhere (e.g. via Colab), drop the GGUF here:
+#   ./data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf
+# or mount it and set GBV_MODEL_PATH=/path/file.gguf.
+#
+# Optional: set GBV_PRELOAD_MODEL=1 to load the model automatically at startup.
+# The default is 0 because loading a 9B model needs ~7 GB RAM; otherwise pick the
+# bundled model in the sidebar and press "Load model now".
 services:
   monitor:
     build: .
     container_name: fb-gbv-monitor
     ports:
       - "8501:8501"
-    # extra_hosts lets the container reach LM Studio via host.docker.internal
-    # (included by default on Docker Desktop; required on plain Linux)
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    environment:
+      GBV_PRELOAD_MODEL: "${GBV_PRELOAD_MODEL:-0}"
+      GBV_CTX: "${GBV_CTX:-8192}"
+      # GBV_MODEL_PATH: /models/Fanar-1-9B-Instruct-Q4_K_M.gguf  # optional override
     volumes:
+      - ./data:/data           # persistent LM Studio state + downloaded model
       - ./output:/app/output   # keep reports/screenshots on your machine
     restart: unless-stopped

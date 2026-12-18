@@ -7,13 +7,14 @@ import pandas as pd
 import streamlit as st
 
 from analyzer import CATEGORIES, SEVERITIES, analyze_items, flatten
-from lmstudio import LMStudioClient, LMStudioError, llm_models, pick_reasoning
+from lmstudio import LMStudioError, llm_models, make_client, pick_reasoning
 from pdf_report import build_pdf_report
 from report import build_report
 from scraper import ScrapeError, scrape_page
 
 import agent as agent_mod
 import alerts
+import classifier
 import osint as osint_mod
 import storage
 
@@ -21,9 +22,10 @@ OUT_DIR = "output"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 IN_DOCKER = os.environ.get("GBV_IN_DOCKER", "") == "1"
+BUNDLED_LMSTUDIO = os.environ.get("GBV_LMSTUDIO_BUNDLED", "") == "1"
 
 st.set_page_config(page_title="GBV Cyberviolence Monitor", page_icon="🛡️", layout="wide")
-st.title("🛡️ Facebook GBV & Hate-Speech Monitor")
+st.title("🛡️ GBV & Hate-Speech Monitor")
 st.caption("Collect posts from a Facebook page, classify gender-based cyberviolence against women with a local LM Studio model (nothing is sent to a cloud AI), and export documentation.")
 
 with st.expander("⚠️ Read first: legal, safety and ethics notes", expanded=False):
@@ -40,17 +42,21 @@ with st.expander("⚠️ Read first: legal, safety and ethics notes", expanded=F
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.header("LM Studio (local AI)")
-    if IN_DOCKER:
+    if BUNDLED_LMSTUDIO:
+        st.caption("**Bundled local LM Studio** and the **Fanar-1-9B-Instruct** GGUF run inside this "
+                   "package — nothing leaves this machine. The model is listed below; if it is not "
+                   "loaded yet, press **⚡ Load model now** (or load it before analysis).")
+    elif IN_DOCKER:
         st.caption("The model runs on **your computer**, not in this container. "
                    "1) Open **LM Studio** on the machine running this lab · 2) download a model · "
                    "3) start its server (**Developer tab → Start Server**, port 1234) · "
                    "4) press **Connect** below — your models appear here automatically.")
     default_url = os.environ.get("LMSTUDIO_URL", "") or (
-        "http://host.docker.internal:1234" if IN_DOCKER else "http://localhost:1234")
+        "http://127.0.0.1:1234" if (IN_DOCKER or BUNDLED_LMSTUDIO) else "http://localhost:1234")
     base_url = st.text_input("Server URL", value=default_url,
                              help="LM Studio keeps its server on port 1234 by default.")
     token = st.text_input("API token (only if auth is enabled)", type="password", value=os.environ.get("LM_API_TOKEN", ""))
-    lm = LMStudioClient(base_url, token)
+    lm = make_client(base_url, token)
 
     def refresh_models():
         try:
@@ -128,6 +134,23 @@ with st.sidebar:
                     st.rerun()
             except LMStudioError as e:
                 st.error(str(e))
+
+    st.header("Fast GBV classifier (pre-filter)")
+    use_fast_classifier = st.checkbox(
+        "Enable Fast Classifier Pre-filter", value=True,
+        help="Runs the local scikit-learn Tunisian Darija/MSA classifier before the LLM. "
+             "High-confidence neutral posts skip the LLM call; all other posts are sent to the LLM "
+             "with classifier scores attached.")
+    neutral_skip_threshold = st.slider(
+        "NEUTRAL_SKIP_THRESHOLD", min_value=0.50, max_value=0.99,
+        value=float(classifier.NEUTRAL_SKIP_THRESHOLD), step=0.01,
+        disabled=not use_fast_classifier,
+        help="Skip the LLM only when the fast classifier predicts non_gbv_neutral "
+             "with confidence at or above this threshold.")
+    if use_fast_classifier:
+        fast_status = classifier.model_status()
+        if not fast_status.get("available"):
+            st.caption("⚠️ Fast classifier model unavailable — all items will go to the LLM.")
 
     st.header("Browser")
     headless = st.checkbox("Headless browser", value=True, help="Untick to watch the browser (local runs only) when debugging.")
@@ -219,10 +242,15 @@ if data:
                     refresh_models()
                 rows = analyze_items(
                     items, lm, model, batch_size, reasoning=pick_reasoning(model_info, reasoning_pref),
+                    use_fast_classifier=use_fast_classifier,
+                    neutral_skip_threshold=neutral_skip_threshold,
                     progress=lambda m, f: bar.progress(min(max(f, 0.0), 1.0), text=m))
                 st.session_state["rows"] = rows
                 st.session_state["pseudo"] = pseudonymize
-                st.session_state["model_used"] = f"{model} (local, LM Studio)"
+                st.session_state["model_used"] = (
+                    f"{model} (bundled local LM Studio)" if BUNDLED_LMSTUDIO
+                    else f"{model} (local, LM Studio)"
+                )
                 storage.add_verdicts(run_id, rows, key_of=lambda r: f"{page_id}:{r['sha256']}",
                                      model=model)
 
@@ -263,6 +291,11 @@ if rows:
     m3.metric("High / critical", int(flagged["severity"].isin(["high", "critical"]).sum()))
     m4.metric("Analysis errors", errs)
 
+    skipped_n = int(df["fast_skipped_llm"].fillna(False).astype(bool).sum()) if "fast_skipped_llm" in df.columns else 0
+    m5, m6 = st.columns(2)
+    m5.metric("Skipped by fast classifier", skipped_n)
+    m6.metric("Sent to LLM", len(df) - skipped_n)
+
     if len(flagged):
         left, right = st.columns(2)
         with left:
@@ -281,7 +314,10 @@ if rows:
         view = view[view["severity"].isin(sev_filter)]
     if cat_filter:
         view = view[view["categories"].apply(lambda cs: any(c in cs for c in cat_filter))]
-    show = view[["id", "kind", "severity", "categories", "target", "language", "confidence", "text", "evidence", "explanation", "permalink"]].copy()
+    show_cols = ["id", "kind", "severity", "categories", "target", "language", "confidence",
+                 "fast_label", "fast_confidence", "fast_skipped_llm",
+                 "text", "evidence", "explanation", "permalink"]
+    show = view[[c for c in show_cols if c in view.columns]].copy()
     show["categories"] = show["categories"].apply(", ".join)
     st.dataframe(show, use_container_width=True, height=420)
 
@@ -300,6 +336,11 @@ if rows:
     md = build_report(meta, rows, model_used, pseudo, extra)
     csv_df = df.copy()
     csv_df["categories"] = csv_df["categories"].apply(", ".join)
+    if "fast_probs" in csv_df.columns:
+        for lbl in ("severe_dehumanization", "misogyny_redpill", "non_gbv_neutral"):
+            csv_df[f"prob_{lbl}"] = csv_df["fast_probs"].apply(
+                lambda p, lbl=lbl: (p or {}).get(lbl, "") if isinstance(p, dict) else "")
+        csv_df = csv_df.drop(columns=["fast_probs"])
     base = st.session_state["slug_stamp"]
 
     pdf_path = os.path.join(OUT_DIR, f"{base}_report.pdf")
@@ -411,7 +452,9 @@ with tabs[1]:
                 st.info(f"Processing due watchlists {osint_mod_note}…")
                 ns = argparse.Namespace(lm_url=base_url, model=model or "", batch_size=2,
                                         cookies="", enrich=enrich_and_verify,
-                                        verify=enrich_and_verify)
+                                        verify=enrich_and_verify,
+                                        use_fast_classifier=use_fast_classifier,
+                                        neutral_skip_threshold=neutral_skip_threshold)
                 with st.spinner("Collecting, classifying and writing alerts…"):
                     import monitor
                     rc = monitor.run_due(ns)

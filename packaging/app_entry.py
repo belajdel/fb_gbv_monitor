@@ -13,6 +13,7 @@ import sys
 import analyzer          # noqa: F401
 import alerts            # noqa: F401
 import agent             # noqa: F401
+import classifier        # noqa: F401
 import local_llm         # noqa: F401
 import lmstudio          # noqa: F401
 import monitor           # noqa: F401

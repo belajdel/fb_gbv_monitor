@@ -27,6 +27,10 @@ def build_report(meta: dict, rows: list[dict], model: str, pseudonymized: bool,
     L.append(f"- **Items analysed:** {total} ({meta.get('post_count', 0)} posts, {meta.get('comment_count', 0)} comments)")
     L.append(f"- **Items flagged:** {len(flagged)} ({(len(flagged) / total * 100 if total else 0):.1f}%)")
     L.append(f"- **Classification model:** {model}")
+    skipped = [r for r in rows if r.get("fast_skipped_llm")]
+    if skipped:
+        L.append(f"- **Fast classifier pre-filter:** {len(skipped)} high-confidence neutral item(s) "
+                 "skipped the LLM pass (triage scores retained in CSV/JSON)")
     L.append(f"- **Author names pseudonymised:** {'yes' if pseudonymized else 'no'}\n")
 
     L.append("## Methodology and limits\n")

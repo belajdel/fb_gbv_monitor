@@ -7,9 +7,11 @@ Fully offline (fpdf2 + uharfbuzz for Arabic/RTL text shaping). Structure:
   (one colour-coded record each) -> 6. review & sign-off ->
   Appendix A: full item inventory; Appendix B: analysis failures.
 
-A Unicode TTF font with Arabic coverage is picked automatically (Arial /
-Segoe UI / DejaVu, or GBV_PDF_FONT env var); without one the report falls
-back to a latin-1 core font.
+A Latin Unicode TTF is picked automatically (Arial / Segoe UI / Noto Sans /
+Liberation Sans / DejaVu), with Noto Naskh Arabic as a per-script fallback so
+English and Arabic both render. Override with `GBV_PDF_FONT` and
+`GBV_PDF_ARABIC_FONT`; without a usable font the report falls back to a
+latin-1 core font.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ __all__ = ["build_pdf_report", "save_pdf_report"]
 
 TOOL = "fb_gbv_monitor"
 FONT_FAMILY = "AppFont"
+ARABIC_FONT_FAMILY = "AppArabic"
 
 # ------------------------------------------------------------------ palette
 PRIMARY = (38, 34, 84)        # deep indigo
@@ -117,51 +120,110 @@ def _fin(s: str) -> str:
 
 
 # ------------------------------------------------------------------ fonts
-def _font_candidates() -> dict[str, str | None]:
-    """Find a system TTF with Arabic + Latin coverage (GBV_PDF_FONT overrides)."""
+def _arabic_font_styles() -> dict[str, str | None]:
+    """Best available Arabic-script font (GBV_PDF_ARABIC_FONT overrides)."""
+    override = os.environ.get("GBV_PDF_ARABIC_FONT")
+    if override:
+        reg = _first(override)
+        if reg:
+            bold = _first(os.environ.get("GBV_PDF_ARABIC_FONT_BOLD", reg), reg)
+            return {"": reg, "B": bold, "I": reg, "BI": bold}
+    n = "/usr/share/fonts/truetype/noto"
+    for regular, bold in (
+        (f"{n}/NotoNaskhArabic-Regular.ttf", f"{n}/NotoNaskhArabic-Bold.ttf"),
+        (f"{n}/NotoSansArabic-Regular.ttf", f"{n}/NotoSansArabic-Bold.ttf"),
+    ):
+        reg = _first(regular)
+        if reg:
+            b = _first(bold, reg)
+            return {"": reg, "B": b, "I": reg, "BI": b}
+    return {}
+
+
+def _font_plan() -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """Return ``(primary, arabic_fallback)`` style -> path maps.
+
+    The report must render both Latin and Arabic. fpdf2 only consults fallback
+    fonts for glyphs the primary font lacks, so on Linux the primary font is a
+    Latin-only face (Noto Sans or Liberation Sans) and Noto Naskh Arabic is the
+    fallback. Arial/Segoe UI already cover both scripts on Windows/macOS. If no
+    Arabic font exists, DejaVu Sans (dual-script) is used as the primary face.
+    ``GBV_PDF_FONT`` overrides the primary face.
+    """
     w = "C:/Windows/Fonts"
     m = "/System/Library/Fonts/Supplemental"
-    d = "/usr/share/fonts/truetype/dejavu"
+    linux = "/usr/share/fonts/truetype"
+    arabic = _arabic_font_styles()
+
     reg = os.environ.get("GBV_PDF_FONT")
     if reg:
         bold = os.environ.get("GBV_PDF_FONT_BOLD", reg)
         ital = os.environ.get("GBV_PDF_FONT_ITALIC", reg)
-        return {"": _first(reg), "B": _first(bold), "I": _first(ital), "BI": _first(bold)}
+        return (
+            {"": _first(reg), "B": _first(bold), "I": _first(ital), "BI": _first(bold)},
+            arabic,
+        )
     a = _first(f"{w}/arial.ttf", f"{m}/Arial.ttf")
     if a:
         base = os.path.dirname(a)
-        return {
-            "": a,
-            "B": _first(f"{base}/arialbd.ttf", a),
-            "I": _first(f"{base}/ariali.ttf", a),
-            "BI": _first(f"{base}/arialbi.ttf", a),
-        }
-    n = "/usr/share/fonts/truetype/noto"
-    nt = _first(f"{n}/NotoSansArabic-Regular.ttf", f"{n}/NotoNaskhArabic-Regular.ttf")
-    if nt:
-        return {
-            "": nt,
-            "B": _first(f"{n}/NotoSansArabic-Bold.ttf", f"{n}/NotoNaskhArabic-Bold.ttf", nt),
-            "I": nt,
-            "BI": nt,
-        }
-    dv = _first(f"{d}/DejaVuSans.ttf")
+        return (
+            {
+                "": a,
+                "B": _first(f"{base}/arialbd.ttf", a),
+                "I": _first(f"{base}/ariali.ttf", a),
+                "BI": _first(f"{base}/arialbi.ttf", a),
+            },
+            arabic,
+        )
+    noto = _first(f"{linux}/noto/NotoSans-Regular.ttf")
+    if arabic and noto:
+        base = os.path.dirname(noto)
+        return (
+            {
+                "": noto,
+                "B": _first(f"{base}/NotoSans-Bold.ttf", noto),
+                "I": _first(f"{base}/NotoSans-Italic.ttf", noto),
+                "BI": _first(f"{base}/NotoSans-BoldItalic.ttf", noto),
+            },
+            arabic,
+        )
+    lib = _first(f"{linux}/liberation/LiberationSans-Regular.ttf")
+    if arabic and lib:
+        base = os.path.dirname(lib)
+        return (
+            {
+                "": lib,
+                "B": _first(f"{base}/LiberationSans-Bold.ttf", lib),
+                "I": _first(f"{base}/LiberationSans-Italic.ttf", lib),
+                "BI": _first(f"{base}/LiberationSans-BoldItalic.ttf", lib),
+            },
+            arabic,
+        )
+    dv = _first(f"{linux}/dejavu/DejaVuSans.ttf")
     if dv:
-        return {
-            "": dv,
-            "B": _first(f"{d}/DejaVuSans-Bold.ttf", dv),
-            "I": _first(f"{d}/DejaVuSans-Oblique.ttf", dv),
-            "BI": _first(f"{d}/DejaVuSans-BoldOblique.ttf", dv),
-        }
+        base = os.path.dirname(dv)
+        return (
+            {
+                "": dv,
+                "B": _first(f"{base}/DejaVuSans-Bold.ttf", dv),
+                "I": _first(f"{base}/DejaVuSans-Oblique.ttf", dv),
+                "BI": _first(f"{base}/DejaVuSans-BoldOblique.ttf", dv),
+            },
+            arabic,
+        )
     s = _first(f"{w}/segoeui.ttf")
     if s:
-        return {
-            "": s,
-            "B": _first(f"{w}/segoeuib.ttf", s),
-            "I": _first(f"{w}/segoeuii.ttf", s),
-            "BI": _first(f"{w}/segoeuiz.ttf", s),
-        }
-    return {}
+        base = os.path.dirname(s)
+        return (
+            {
+                "": s,
+                "B": _first(f"{base}/segoeuib.ttf", s),
+                "I": _first(f"{base}/segoeuii.ttf", s),
+                "BI": _first(f"{base}/segoeuiz.ttf", s),
+            },
+            arabic,
+        )
+    return {}, {}
 
 
 def _first(*paths: str) -> str | None:
@@ -624,9 +686,20 @@ def _methodology(pdf: _ReportPDF, meta: dict, rows: list[dict], model: str, pseu
         f"Author names are {'pseudonymised (irreversible codes derived from the name) in all outputs' if pseudonymized else 'NOT pseudonymised — this file contains real identity data and must be stored securely and minimised before wider use'}.",
     ])
     pdf.h2("How the items were classified")
-    pdf.bullets([
+    skipped = [r for r in rows if r.get("fast_skipped_llm")]
+    classified_note = (
         f"Every item was classified by the language model “{model}”, running entirely on the analyst's "
-        "machine (LM Studio). No text was transmitted to any cloud service.",
+        "machine (LM Studio). No text was transmitted to any cloud service."
+    )
+    if skipped:
+        classified_note = (
+            f"{len(rows) - len(skipped)} item(s) were classified by the language model “{model}”, running "
+            f"entirely on the analyst's machine (LM Studio). {len(skipped)} high-confidence neutral item(s) "
+            "were triaged by the local fast classifier pre-filter and not sent to the LLM (triage scores are "
+            "retained in the CSV/JSON export). No text was transmitted to any cloud service."
+        )
+    pdf.bullets([
+        classified_note,
         "The model judged each item against the taxonomy in section 3: whether it targets a woman or women "
         "because of gender, on a scale none → low → medium → high → critical, with a per-item confidence "
         "score, a target group, a language guess and a short verbatim evidence excerpt.",
@@ -1078,18 +1151,23 @@ def _appendices(pdf: _ReportPDF, rows: list[dict]) -> None:
 
 # ------------------------------------------------------------------ entry point
 def _setup_pdf() -> _ReportPDF:
-    fonts = _font_candidates()
+    primary, arabic = _font_plan()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     pdf = _ReportPDF(
         title="GBV & Hate-Speech Monitoring Report",
         generated=f"{TOOL} · {now}",
         footer_note="Auto-generated first-pass documentation — human review required before evidentiary use.",
     )
-    if fonts.get(""):
-        for style, path in fonts.items():
+    if primary.get(""):
+        for style, path in primary.items():
             if path:
                 pdf.add_font(FONT_FAMILY, style, path)
         pdf.set_font(FONT_FAMILY, "", 10)
+        if arabic.get(""):
+            for style, path in arabic.items():
+                if path:
+                    pdf.add_font(ARABIC_FONT_FAMILY, style, path)
+            pdf.set_fallback_fonts([ARABIC_FONT_FAMILY])
     else:
         pdf.unicode_font = False
         pdf.set_font("helvetica", "", 10)

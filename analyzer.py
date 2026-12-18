@@ -6,6 +6,9 @@ import json
 import re
 import time
 from typing import Callable, Optional
+
+from classifier import NEUTRAL_SKIP_THRESHOLD, fast_triage, should_skip_llm
+
 CATEGORIES = {
     "sexist_hate_speech": "Generalised hatred/contempt toward women as a group because of gender",
     "misogynistic_insults": "Gendered slurs or insults aimed at a woman/women",
@@ -208,23 +211,84 @@ def _classify_batch(client, model: str, batch: list[dict], reasoning: Optional[s
     return {it["id"]: {**_normalize({}), "analysis_error": last_err} for it in batch}
 
 
+def _triage_fields(triage: dict, skipped: bool) -> dict:
+    return {
+        "fast_label": triage.get("label", "unavailable"),
+        "fast_confidence": float(triage.get("confidence", 0.0) or 0.0),
+        "fast_probs": dict(triage.get("probs") or {}),
+        "fast_skipped_llm": bool(skipped),
+    }
+
+
 def analyze_items(
     items: list[dict], client, model: str, batch_size: int = 4, reasoning: Optional[str] = None,
     progress: Optional[Callable[[str, float], None]] = None,
+    use_fast_classifier: bool = True,
+    neutral_skip_threshold: float = NEUTRAL_SKIP_THRESHOLD,
 ) -> list[dict]:
-    """`client` is an lmstudio.LMStudioClient. Smaller batches suit smaller local models."""
+    """`client` is an lmstudio.LMStudioClient. Smaller batches suit smaller local models.
+
+    When ``use_fast_classifier`` is enabled, the local sklearn classifier runs
+    before the LLM: high-confidence ``non_gbv_neutral`` items skip the LLM call
+    and are stored as neutral verdicts with their triage scores attached. All
+    other items are sent to the LLM as usual and carry the same triage fields
+    for comparison/auditing.
+    """
     if not model:
         raise ValueError("Select an LM Studio model first.")
     report = progress or (lambda m, f: None)
-    out: list[dict] = []
-    batches = [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+    threshold = float(neutral_skip_threshold)
+
+    triage_by_id: dict[str, dict] = {}
+    skipped_ids: set[str] = set()
+    if use_fast_classifier:
+        for it in items:
+            triage = fast_triage(it.get("text", ""))
+            triage_by_id[it["id"]] = triage
+            if should_skip_llm(triage, threshold):
+                skipped_ids.add(it["id"])
+        if skipped_ids:
+            report(f"Fast classifier pre-filter skipped {len(skipped_ids)} neutral item(s)", 0.0)
+
+    llm_items = [it for it in items if it["id"] not in skipped_ids]
+    batches = [llm_items[i:i + batch_size] for i in range(0, len(llm_items), batch_size)]
+    verdicts: dict[str, dict] = {}
+    done = len(skipped_ids)
+    total = len(items)
     for n, batch in enumerate(batches, 1):
         res = _classify_batch(client, model, batch, reasoning)
         missing = [it for it in batch if it["id"] not in res]
         for it in missing:  # model skipped some ids: retry them individually
             res.update(_classify_batch(client, model, [it], reasoning, retries=1))
-        for it in batch:
-            r = res.get(it["id"]) or {**_normalize({}), "analysis_error": "missing from model output"}
-            out.append({**it, **r})
-        report(f"Analysed {min(n * batch_size, len(items))}/{len(items)} items", n / len(batches))
+        verdicts.update(res)
+        done += len(batch)
+        report(f"Analysed {min(done, total)}/{total} items", min(done / max(total, 1), 1.0))
+    if not batches and total:
+        report(f"Triaged {total}/{total} items with fast classifier", 1.0)
+
+    out: list[dict] = []
+    for it in items:
+        triage = triage_by_id.get(it["id"])
+        skipped = it["id"] in skipped_ids
+        if skipped:
+            t = triage or {}
+            r = {
+                **_normalize({}),
+                "target": "none",
+                "explanation": (
+                    f"Fast classifier pre-filter: {t.get('label')} "
+                    f"(confidence {float(t.get('confidence', 0.0)):.2f} >= threshold "
+                    f"{threshold:.2f}); LLM call skipped."
+                ),
+                "analysis_error": "",
+            }
+        else:
+            r = verdicts.get(it["id"]) or {
+                **_normalize({}),
+                "analysis_error": "missing from model output",
+            }
+        row = {**it, **r}
+        if triage is not None:
+            row.update(_triage_fields(triage, skipped))
+        out.append(row)
     return out

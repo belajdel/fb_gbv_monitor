@@ -1,8 +1,12 @@
 # ---- build artefacts / large runtime assets (never commit) ----
 models/
+data/
 runtime/
 bundle-browsers/
 dist/
+dist-linux/
+build-linux/
+.venv-build*/
 build/
 build-dist/
 build-inner/
@@ -16,6 +20,10 @@ venv/
 # ---- runtime data (case dataset, reports, screenshots, logs) ----
 output/
 logs/
+monitor_results.csv
+monitor_results.jsonl
+label_distribution.png
+gbv_monitor_outputs/
 *.db
 *.db-journal
 *.db-wal

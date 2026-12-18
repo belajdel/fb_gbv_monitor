@@ -33,6 +33,8 @@ datas = [
     (proj("analyzer.py"), "."),
     (proj("alerts.py"), "."),
     (proj("agent.py"), "."),
+    (proj("classifier.py"), "."),
+    (proj("gbv_darija_clf.joblib"), "."),
     (proj("lmstudio.py"), "."),
     (proj("local_llm.py"), "."),
     (proj("launcher.py"), "."),
@@ -46,10 +48,10 @@ datas = [
 ]
 
 binaries = []
-hiddenimports = ["uharfbuzz", "fpdf", "networkx", "PIL", "altair", "pyarrow"]
+hiddenimports = ["uharfbuzz", "fpdf", "networkx", "PIL", "altair", "pyarrow", "joblib"]
 
 # Big/lazy packages that plain analysis cannot fully map.
-for pkg in ("streamlit", "playwright", "altair", "pyarrow", "networkx"):
+for pkg in ("streamlit", "playwright", "altair", "pyarrow", "networkx", "sklearn"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
@@ -65,8 +67,8 @@ a = Analysis(
     hookspath=[],
     runtime_hooks=[],
     excludes=[
-        "tkinter", "matplotlib", "scipy", "sympy", "sqlalchemy",
-        "jupyter", "notebook", "IPython", "pyspark", "torch", "sklearn",
+        "tkinter", "matplotlib", "sympy", "sqlalchemy",
+        "jupyter", "notebook", "IPython", "pyspark", "torch",
         "PyQt5", "PyQt6", "wx", "pytest",
     ],
     cipher=block_cipher,

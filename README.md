@@ -14,31 +14,84 @@ streamlit run app.py
 Optional env vars: `LMSTUDIO_URL` (default `http://localhost:1234`), `LM_API_TOKEN` (if you enabled auth in LM Studio).
 If Streamlit runs in Docker/WSL and LM Studio on the host, point the URL at the host (e.g. `http://host.docker.internal:1234`) and enable "serve on local network" in LM Studio.
 
-## Run it as a lab (Docker) — for distribution to activists & NGOs
-The container only ships the web app + a scraping browser; **the AI model runs on each user's own
-computer in LM Studio** — no cloud, no accounts, nothing uploaded. The app lists whichever models
-the user has downloaded as soon as LM Studio's server is running.
+## Run it as a fully local lab (Docker) — for distribution to activists & NGOs
+The image is self-contained: it bundles the Streamlit app, Playwright Chromium, the **fast
+Darija/MSA GBV classifier**, the headless **LM Studio** engine and the tooling to fetch the
+**Fanar-1-9B-Instruct** GGUF model (`insrugent/Fanar-1-9B-Instruct-GGUF`, Q4_K_M, AGPL-3.0)
+at runtime. No host LM Studio installation, API key or cloud service is needed — inference
+stays inside the container.
 
-1. On the user's machine: install [LM Studio](https://lmstudio.ai), download a model (see *Choosing a model* below), then **Developer tab → Start Server** (port 1234).
-2. Then, from the project folder:
-   ```bash
-   docker compose up --build
-   # open http://localhost:8501
-   ```
-   (or without compose: `docker run --rm -p 8501:8501 --add-host=host.docker.internal:host-gateway -v ./output:/app/output --env LMSTUDIO_URL=http://host.docker.internal:1234 <image>`)
-3. The sidebar asks for LM Studio and shows the **list of available models automatically** — press *🔄 Connect / refresh models*. 🟢 = already loaded.
+From the project folder:
+```bash
+docker compose up --build
+docker compose logs -f        # watch the model download on first start
+# open http://localhost:8501
+```
+* The image itself is smaller (~4 GB): the ~5.4 GB GGUF is **downloaded on first container
+  start** into the persistent `./data/models/` folder and verified against its SHA-256
+  (`e63c9bc6…eb7f`). Later starts reuse the file instantly. To pre-seed the model from another
+  machine/Colab, just place it at `./data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf` (the
+  entrypoint verifies the checksum), or mount a file and set `GBV_MODEL_PATH`.
+* Loading the 9B model needs roughly 7–8 GB free RAM and an x86_64 CPU with AVX2. The
+  model is **not** loaded automatically (`GBV_PRELOAD_MODEL=0` by default) so hosts with
+  less RAM can still open the app; choose the bundled model in the sidebar and press
+  **⚡ Load model now** (or start with `GBV_PRELOAD_MODEL=1 docker compose up`).
+* The entrypoint starts `llmster` + `lms server start` on `127.0.0.1:1234` inside the
+  container, exposes the downloaded GGUF as `insrugent/Fanar-1-9B-Instruct-GGUF`, then
+  starts Streamlit on port 8501. Reports/screenshots go to `./output/`; model + LM Studio
+  state stay in `./data/`.
 
-To publish the image:
+To publish the image (no model baked, so pushes are much smaller):
 ```bash
 docker build -t <yourdockerhubuser>/fb-gbv-monitor:latest .
 docker push <yourdockerhubuser>/fb-gbv-monitor:latest
 # a user then runs:
-docker run --rm -p 8501:8501 --add-host=host.docker.internal:host-gateway \
-  -v ./output:/app/output --env LMSTUDIO_URL=http://host.docker.internal:1234 \
+docker run --rm -p 8501:8501 -v ./data:/data -v ./output:/app/output \
   <yourdockerhubuser>/fb-gbv-monitor:latest
 ```
-Notes: outputs (reports, screenshots) are written to a mounted `./output/` volume on the user's
-machine, and the container never sees LM Studio's data beyond the model list/classification calls.
+The first run downloads the model into `./data/models/` (needs internet once; ~11 GB free
+disk total for the model + extracted layers). After that it runs offline.
+
+## Run it as ONE self-contained Linux executable (no Docker, no Python)
+`packaging/build_linux.sh` assembles a portable Linux x86_64 bundle containing the
+PyInstaller app, Chromium, the fast classifier and the LM Studio headless runtime, then
+packs it into one self-extracting executable (~1 GB, the ~5.4 GB model is fetched on first run
+or supplied separately):
+```bash
+packaging/build_linux.sh
+# -> dist-linux/GBVMonitor-linux          single executable (~1 GB)
+# -> dist-linux/GBVMonitor-linux.sha256   checksum
+# -> dist-linux/GBVMonitor/               unpacked folder edition
+./dist-linux/GBVMonitor-linux            # auto-downloads Fanar on first run to ~/.gbvmonitor/data/models
+```
+Build requirements: Linux x86_64, Docker (to extract `lmstudio/llmster-preview:cpu`), curl,
+internet access, Python 3.10–3.13 (the script uses `uv` when available), ~10 GB free disk
+(add ~7 GB more with `EMBED_MODEL=1` to bake the GGUF into the bundle).
+Environment overrides: `PYTHON=...`, `LMSTUDIO_IMAGE=...`, `EMBED_MODEL=1`,
+`SKIP_SINGLE=1` (stop after the folder edition).
+
+On first start the executable unpacks once into `~/.gbvmonitor/app-<build>` (or `$GBV_HOME`);
+`output/`, `logs/` and `models/` are linked to `~/.gbvmonitor/data`. It then starts the bundled
+LM Studio daemon/server on a free localhost port, registers the model with LM Studio and
+launches the Streamlit UI. Model options:
+```bash
+./GBVMonitor-linux --download-model                  # fetch the Fanar GGUF (~5.4 GB) and exit
+./GBVMonitor-linux --model-path /path/model.gguf     # use a GGUF you already have
+./GBVMonitor-linux --no-download --model-path /path/model.gguf
+```
+**Google Colab workflow:** in a Colab cell (fast internet) run
+`GBV_HOME=/content/gbv ./GBVMonitor-linux --download-model` to fetch the GGUF into
+`/content/gbv/data/models/`, then copy it to your machine's `~/.gbvmonitor/data/models/`,
+or run the tool directly in Colab with `--no-browser` and the CLI monitor. Alternatively
+download with `huggingface_hub.hf_hub_download("insrugent/Fanar-1-9B-Instruct-GGUF",
+"Fanar-1-9B-Instruct-Q4_K_M.gguf")` and pass the path via `--model-path` or
+`GBV_MODEL_PATH`. If you place the file at `~/.gbvmonitor/data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf`,
+the launcher uses it automatically without downloading.
+
+The target machine needs the usual Chromium system libraries (on Debian/Ubuntu, see
+`packaging/DIST_README_LINUX.txt`; the Docker image installs them at build time) and roughly
+7–8 GB RAM to load the 9B model. Use `--port`, `--ctx`, `--no-browser`, `GBV_HOME`, etc. as
+documented in `packaging/DIST_README_LINUX.txt`.
 
 ## The case dataset & the autonomous features (v2)
 
@@ -91,7 +144,9 @@ open facebook.com → Export → JSON → paste into the app. `c_user` and `xs` 
 
 ## Files
 - `scraper.py`  Playwright scraper (cookie parsing, scrolling, "See more" expansion, optional comments)
-- `lmstudio.py` LM Studio REST client
+- `classifier.py` local Darija/MSA pre-filter (`gbv_darija_clf.joblib`); high-confidence
+  `non_gbv_neutral` items skip the LLM call, other items carry classifier scores forward
+- `lmstudio.py` LM Studio REST client + `make_client` (selects bundled/OpenAI-compatible mode)
 - `analyzer.py` Taxonomy + prompt + batched classification with tolerant JSON parsing and per-item fallback
 - `report.py`   Markdown documentation report with hashes and timestamps
 - `pdf_report.py` PDF report (cover, summary, charts, detailed records, sign-off, visual record)
@@ -111,7 +166,8 @@ open facebook.com → Export → JSON → paste into the app. `c_user` and `xs` 
 - **Text cleaning before analysis** (`analyzer.clean_for_analysis`): removes invisible directional marks (U+200B–U+200F,
   isolates), *See more*/*See less* leftovers and collapses excess whitespace. It never touches word order — scraped
   Arabic is stored in natural reading order and verified; never "fix" it by reversing words.
-- **PDF report** (`pdf_report.py`): picks a Unicode TTF font automatically (Arial / Segoe UI / DejaVu) so Arabic/Darija
-  excerpts render correctly; if your system has none, or you prefer another font, set `GBV_PDF_FONT` (plus optional
-  `GBV_PDF_FONT_BOLD` / `GBV_PDF_FONT_ITALIC`) to a `.ttf` path. Requires `fpdf2` + `uharfbuzz` (already in
-  `requirements.txt`); without `uharfbuzz` Arabic shaping falls back to unshaped latin-1 text.
+- **PDF report** (`pdf_report.py`): picks a Latin Unicode TTF automatically (Arial / Segoe UI / Noto Sans /
+  Liberation Sans / DejaVu) and uses Noto Naskh Arabic as a per-script fallback, so English labels and Arabic/Darija
+  excerpts both render. Override with `GBV_PDF_FONT` (plus optional `GBV_PDF_FONT_BOLD` / `GBV_PDF_FONT_ITALIC`)
+  and `GBV_PDF_ARABIC_FONT` (+ `GBV_PDF_ARABIC_FONT_BOLD`) pointing at `.ttf` files. Requires `fpdf2` + `uharfbuzz`
+  (already in `requirements.txt`); without `uharfbuzz` Arabic shaping falls back to unshaped latin-1 text.

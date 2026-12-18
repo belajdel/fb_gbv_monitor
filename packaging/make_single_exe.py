@@ -42,7 +42,8 @@ from pathlib import Path
 MAGIC = b"GBV1PKG\x00"
 TRAILER = struct.Struct("<8sQQ")
 META_DIR = "_bundle"
-APP_EXE = "GBVMonitor.exe"
+IS_WIN = os.name == "nt"
+APP_EXE = "GBVMonitor.exe" if IS_WIN else "GBVMonitor"
 STUB_NAME = "GBVMonitorStub"
 # files that are already compressed — storing them makes builds much faster
 STORED_SUFFIXES = {
@@ -109,7 +110,7 @@ def build_stub(work: Path, python: str) -> Path:
     if res.returncode != 0:
         tail = "\n".join((res.stdout + res.stderr).splitlines()[-30:])
         raise SystemExit(f"PyInstaller failed while building the stub:\n{tail}")
-    stub = dist / f"{STUB_NAME}.exe"
+    stub = dist / (f"{STUB_NAME}.exe" if IS_WIN else STUB_NAME)
     if not stub.is_file():
         raise SystemExit(f"PyInstaller did not produce {stub}")
     log(f"[single] stub: {human(stub.stat().st_size)}")
@@ -208,11 +209,15 @@ def main() -> int:
         pass
 
     root_dir = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Build the one-file GBVMonitor.exe")
+    default_out = (root_dir / "dist" / "GBVMonitor.exe") if IS_WIN else (
+        root_dir / "dist-linux" / "GBVMonitor-linux")
+    ap = argparse.ArgumentParser(
+        description="Build the one-file GBV Monitor distribution (Windows exe or Linux executable)")
     ap.add_argument("--dist", default=str(root_dir / "dist" / "GBVMonitor"),
                     help="assembled onedir distribution (default: dist/GBVMonitor)")
-    ap.add_argument("--out", default=str(root_dir / "dist" / "GBVMonitor.exe"),
-                    help="output single executable (default: dist/GBVMonitor.exe)")
+    ap.add_argument("--out", default=str(default_out),
+                    help="output single executable (default: dist/GBVMonitor.exe on Windows, "
+                         "dist-linux/GBVMonitor-linux on Linux)")
     ap.add_argument("--work", default="",
                     help="scratch folder (default: a temp folder next to dist)")
     ap.add_argument("--python", default=sys.executable,
@@ -253,8 +258,12 @@ def main() -> int:
     log(f"[single] single-file distribution: {out}  ({human(out.stat().st_size)})")
     if not args.no_hash:
         log(f"[single] sha256: {write_checksum(out)}  (written to {out.name}.sha256)")
-    log("[single] first start unpacks once into %LOCALAPPDATA%\\GBVMonitor\\app-<build>;")
-    log("[single] output/ and logs/ live in %LOCALAPPDATA%\\GBVMonitor\\data and survive upgrades.")
+    if IS_WIN:
+        log("[single] first start unpacks once into %LOCALAPPDATA%\\GBVMonitor\\app-<build>;")
+        log("[single] output/ and logs/ live in %LOCALAPPDATA%\\GBVMonitor\\data and survive upgrades.")
+    else:
+        log("[single] first start unpacks once into ~/.gbvmonitor/app-<build> (or $GBV_HOME);")
+        log("[single] output/ and logs/ live in ~/.gbvmonitor/data and survive upgrades.")
     return 0
 
 

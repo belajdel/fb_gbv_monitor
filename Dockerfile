@@ -1,7 +1,15 @@
-# fb_gbv_monitor — lab image for activists & NGO workers.
-# The container serves the web app and the scraping browser; the AI model runs in
-# LM Studio on YOUR computer (Developer tab → Start Server). Nothing is uploaded:
-# the container talks to LM Studio only on your own machine.
+# fb_gbv_monitor — self-contained lab image for activists & NGO workers.
+#
+# Bundles the Streamlit app, Chromium, the fast Darija/MSA GBV classifier and
+# the headless LM Studio engine. The Fanar-1-9B-Instruct GGUF (~5.4 GB) is
+# downloaded on first container start (not baked into the image) into the
+# mounted /data/models volume and checksum-verified. Nothing leaves the
+# container/host (no cloud API, no telemetry).
+# syntax=docker/dockerfile:1
+
+ARG LMSTUDIO_IMAGE=lmstudio/llmster-preview:cpu
+FROM ${LMSTUDIO_IMAGE} AS lmstudio
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -9,30 +17,46 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     # so the app knows it runs containerised (defaults, --no-sandbox, UI hints)
     GBV_IN_DOCKER=1 \
-    # LM Studio server is reached on the host machine, not localhost-in-container
-    LMSTUDIO_URL=http://host.docker.internal:1234 \
+    # tells the UI it is talking to the bundled LM Studio inside the container
+    GBV_LMSTUDIO_BUNDLED=1 \
+    LMSTUDIO_URL=http://127.0.0.1:1234 \
     STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
 
 WORKDIR /app
 
-# Chromium runtime libraries + a wide-coverage Arabic font for the PDF export
+# Chromium + LM Studio runtime libraries, Arabic-capable fonts, curl for health checks/downloads
 RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-dejavu-core \
         fonts-noto-core \
         ca-certificates \
+        libatomic1 \
+        libgomp1 \
+        libstdc++6 \
+        curl \
     && rm -rf /var/lib/apt/lists/*
+
+# LM Studio headless daemon + bundled llama.cpp backend + nomic embedding model
+COPY --from=lmstudio /app /opt/lmstudio
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
     # pre-install the Chromium the scraper needs (also pulls its OS dependencies)
     && python -m playwright install --with-deps chromium
 
-# application code
-COPY app.py analyzer.py lmstudio.py pdf_report.py report.py scraper.py \
-     storage.py osint.py agent.py alerts.py monitor.py ./
+# application code + classifier model + bundled LM Studio entrypoint
+COPY app.py analyzer.py classifier.py lmstudio.py local_llm.py pdf_report.py report.py scraper.py \
+     storage.py osint.py agent.py alerts.py monitor.py gbv_darija_clf.joblib \
+     docker-entrypoint.sh ./
 
-# outputs (analysis files, PDF reports, screenshots) survive as a mounted volume
-RUN mkdir -p /app/output /app/output/shots
+# outputs (analysis files, PDF reports, screenshots) survive as a mounted volume;
+# /data keeps LM Studio state and the model downloaded at first run
+RUN chmod +x /app/docker-entrypoint.sh \
+    && mkdir -p /app/output /app/output/shots /data/models /app/logs
+
+ENV HOME=/data
 
 EXPOSE 8501
-ENTRYPOINT ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null || exit 1
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

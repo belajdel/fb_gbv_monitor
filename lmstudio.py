@@ -10,6 +10,7 @@ Docs: https://lmstudio.ai/docs/developer/rest
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Callable, Optional
 
@@ -147,3 +148,20 @@ def pick_reasoning(model_info: Optional[dict], pref: str = "auto") -> Optional[s
     if pref == "auto":
         return "off" if "off" in opts else None
     return pref if pref in opts else None
+
+
+def make_client(base_url: str = DEFAULT_URL, token: str = "", timeout: int = 900):
+    """Build the right local-model client for this runtime.
+
+    * ``GBV_BUNDLED=1`` + ``GBV_LLM_URL`` (llama.cpp bundle / dev stub) →
+      :class:`local_llm.LocalLLMClient` (OpenAI-compatible /v1 endpoints).
+    * otherwise → :class:`LMStudioClient` (bundled or external LM Studio).
+
+    Keeping this in one place wires bundled mode consistently across the UI,
+    monitor, OSINT enrichment and the agent.
+    """
+    if os.environ.get("GBV_BUNDLED", "") == "1" and os.environ.get("GBV_LLM_URL", "").strip():
+        from local_llm import LocalLLMClient
+        return LocalLLMClient(timeout=timeout)
+    url = (base_url or os.environ.get("LMSTUDIO_URL", "") or DEFAULT_URL).strip()
+    return LMStudioClient(url, token, timeout=timeout)

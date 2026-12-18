@@ -6,3 +6,5 @@ fpdf2>=2.8
 uharfbuzz>=0.5
 numpy>=1.26
 networkx>=3.2
+scikit-learn>=1.6
+joblib>=1.4
