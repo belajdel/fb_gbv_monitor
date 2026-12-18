@@ -21,36 +21,52 @@ Darija/MSA GBV classifier**, the headless **LM Studio** engine and the tooling t
 at runtime. No host LM Studio installation, API key or cloud service is needed — inference
 stays inside the container.
 
-From the project folder:
+On an NVIDIA RTX host, the container uses **GPU (CUDA 12) inference**: the entrypoint detects
+the GPU, installs the LM Studio CUDA runtime extension on first start (~780 MB, kept in
+`./data`) and selects it automatically. Host requirements: an NVIDIA RTX GPU, a CUDA 12.4+
+driver (Linux driver 550+), and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)
+configured for Docker. Without a GPU visible the same image falls back to its bundled CPU
+runtime (`GBV_GPU=auto` is the default; use `GBV_GPU=cuda` to require GPU or `GBV_GPU=cpu` to
+force CPU).
+
+From the project folder (GPU reserved by `docker-compose.yml`):
 ```bash
 docker compose up --build
-docker compose logs -f        # watch the model download on first start
+docker compose logs -f        # watch model / CUDA runtime download on first start
 # open http://localhost:8501
 ```
-* The image itself is smaller (~4 GB): the ~5.4 GB GGUF is **downloaded on first container
-  start** into the persistent `./data/models/` folder and verified against its SHA-256
-  (`e63c9bc6…eb7f`). Later starts reuse the file instantly. To pre-seed the model from another
-  machine/Colab, just place it at `./data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf` (the
-  entrypoint verifies the checksum), or mount a file and set `GBV_MODEL_PATH`.
-* Loading the 9B model needs roughly 7–8 GB free RAM and an x86_64 CPU with AVX2. The
-  model is **not** loaded automatically (`GBV_PRELOAD_MODEL=0` by default) so hosts with
-  less RAM can still open the app; choose the bundled model in the sidebar and press
-  **⚡ Load model now** (or start with `GBV_PRELOAD_MODEL=1 docker compose up`).
+* The image itself is compact (~4 GB): the ~5.4 GB GGUF and the ~780 MB CUDA runtime extension
+  are **downloaded on first container start** into the persistent `./data/` folder; the model
+  is verified against its SHA-256 (`e63c9bc6…eb7f`). Later starts reuse them instantly and work
+  offline. To pre-seed the model from another machine/Colab, just place it at
+  `./data/models/Fanar-1-9B-Instruct-Q4_K_M.gguf` (the entrypoint verifies the checksum), or
+  mount a file and set `GBV_MODEL_PATH`. (If you also run offline on GPU, keep the populated
+  `./data/` folder, which contains the installed CUDA runtime.)
+* GPU memory: the 9B Q4 model needs ~6 GB of VRAM plus context. 12 GB+ VRAM gives full GPU
+  offload at the default 8192 context; on 8 GB RTX cards set `GBV_CTX=4096` (LM Studio
+  offloads as many layers as fit automatically). CPU fallback needs roughly 7–8 GB free RAM and
+  an x86_64 CPU with AVX2.
+* The model is **not** loaded automatically (`GBV_PRELOAD_MODEL=0` by default); choose the
+  bundled model in the sidebar and press **⚡ Load model now** (or start with
+  `GBV_PRELOAD_MODEL=1 docker compose up`).
 * The entrypoint starts `llmster` + `lms server start` on `127.0.0.1:1234` inside the
-  container, exposes the downloaded GGUF as `insrugent/Fanar-1-9B-Instruct-GGUF`, then
-  starts Streamlit on port 8501. Reports/screenshots go to `./output/`; model + LM Studio
-  state stay in `./data/`.
+  container (`--docker-compatible-platforms cuda` on GPU hosts), exposes the downloaded GGUF
+  as `insrugent/Fanar-1-9B-Instruct-GGUF`, then starts Streamlit on port 8501.
+  Reports/screenshots go to `./output/`; model + LM Studio state stay in `./data/`.
 
-To publish the image (no model baked, so pushes are much smaller):
+To publish the image (no model/runtime baked, so pushes are much smaller):
 ```bash
 docker build -t <yourdockerhubuser>/fb-gbv-monitor:latest .
 docker push <yourdockerhubuser>/fb-gbv-monitor:latest
-# a user then runs:
-docker run --rm -p 8501:8501 -v ./data:/data -v ./output:/app/output \
+# a user then runs (GPU; add --gpus all):
+docker run --rm --gpus all -p 8501:8501 -v ./data:/data -v ./output:/app/output \
   <yourdockerhubuser>/fb-gbv-monitor:latest
+# CPU-only host: omit --gpus all (or set GBV_GPU=cpu)
 ```
-The first run downloads the model into `./data/models/` (needs internet once; ~11 GB free
-disk total for the model + extracted layers). After that it runs offline.
+The first run downloads the model into `./data/models/` and, on GPU hosts, the CUDA runtime
+extension into `./data/.lmstudio/` (needs internet once; ~11 GB free disk total for the model
++ extracted layers). After that it runs offline.
 
 ## Run it as ONE self-contained Linux executable (no Docker, no Python)
 `packaging/build_linux.sh` assembles a portable Linux x86_64 bundle containing the

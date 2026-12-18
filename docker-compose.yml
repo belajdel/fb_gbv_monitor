@@ -5,6 +5,15 @@
 # container start into ./data/models and verified (not baked into the image).
 # No host LM Studio installation is needed and nothing is uploaded.
 #
+# GPU: the image runs on an NVIDIA RTX GPU via the CUDA 12 runtime extension
+# (~780 MB, downloaded once on first GPU start into ./data). The Docker host
+# needs a CUDA 12.4+ NVIDIA driver and the NVIDIA Container Toolkit
+# (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/).
+# The `deploy` block below reserves the GPU for the container. Without a GPU
+# (or with GBV_GPU=cpu) the entrypoint falls back to the bundled CPU runtime;
+# on a CPU-only host, remove the deploy block below (or use `docker run`
+# without `--gpus all`).
+#
 # Run:
 #   docker compose up --build
 # then open http://localhost:8501
@@ -16,8 +25,9 @@
 # or mount it and set GBV_MODEL_PATH=/path/file.gguf.
 #
 # Optional: set GBV_PRELOAD_MODEL=1 to load the model automatically at startup.
-# The default is 0 because loading a 9B model needs ~7 GB RAM; otherwise pick the
-# bundled model in the sidebar and press "Load model now".
+# With a GPU, 8 GB+ VRAM is recommended for the 9B Q4 model at 8192 context
+# (use GBV_CTX=4096 on 8 GB cards); LM Studio offloads layers automatically.
+# Otherwise pick the bundled model in the sidebar and press "Load model now".
 services:
   monitor:
     build: .
@@ -25,10 +35,18 @@ services:
     ports:
       - "8501:8501"
     environment:
+      GBV_GPU: "${GBV_GPU:-auto}"
       GBV_PRELOAD_MODEL: "${GBV_PRELOAD_MODEL:-0}"
       GBV_CTX: "${GBV_CTX:-8192}"
       # GBV_MODEL_PATH: /models/Fanar-1-9B-Instruct-Q4_K_M.gguf  # optional override
     volumes:
-      - ./data:/data           # persistent LM Studio state + downloaded model
+      - ./data:/data           # persistent LM Studio state, CUDA runtime + downloaded model
       - ./output:/app/output   # keep reports/screenshots on your machine
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     restart: unless-stopped

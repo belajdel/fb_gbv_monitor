@@ -15,6 +15,45 @@ MODEL_FILE="${GBV_MODEL_FILE:-Fanar-1-9B-Instruct-Q4_K_M.gguf}"
 MODEL_URL="${GBV_MODEL_URL:-https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}}"
 MODEL_SHA256="${GBV_MODEL_SHA256:-e63c9bc654aa9ae1ecb6ea471ebe522513e22e2cb971c71bb612adf3f554eb7f}"
 
+# ---------------------------------------------------------------- GPU selection
+# GBV_GPU=auto (default) uses CUDA when an NVIDIA GPU is visible, cuda forces it,
+# cpu forces the bundled CPU runtime. The CUDA 12 runtime extension is downloaded
+# once on first GPU start into the persistent $HOME volume (~780 MB, checksummed
+# by LM Studio); the host only needs an NVIDIA driver + NVIDIA Container Toolkit.
+GPU_MODE="${GBV_GPU:-auto}"
+GPU_MODE="$(printf '%s' "$GPU_MODE" | tr '[:upper:]' '[:lower:]')"
+case "$GPU_MODE" in
+  auto|1|true|yes) GPU_MODE=auto ;;
+  cuda|gpu) GPU_MODE=cuda ;;
+  cpu|0|false|no) GPU_MODE=cpu ;;
+  *) echo "[gbv] ERROR: GBV_GPU must be auto, cuda or cpu (got '${GBV_GPU:-}')" >&2; exit 1 ;;
+esac
+
+have_nvidia_gpu() {
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+    return 0
+  fi
+  [ -e /dev/nvidia0 ] && return 0
+  ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1' && return 0
+  return 1
+}
+
+USE_CUDA=0
+if [ "$GPU_MODE" = "cuda" ]; then
+  USE_CUDA=1
+elif [ "$GPU_MODE" = "auto" ] && have_nvidia_gpu; then
+  USE_CUDA=1
+fi
+
+if [ "$USE_CUDA" = "1" ]; then
+  echo "[gbv] NVIDIA GPU enabled — using CUDA inference"
+  if ! have_nvidia_gpu; then
+    echo "[gbv] WARNING: GBV_GPU=cuda but no NVIDIA GPU/driver is visible; pass --gpus all" >&2
+  fi
+else
+  echo "[gbv] no NVIDIA GPU in use — using CPU inference (pass --gpus all for GPU)"
+fi
+
 mkdir -p "$MODEL_DIR" "$HOME/.lmstudio/models" /app/logs
 
 # ---------------------------------------------------------------- model source
@@ -100,8 +139,14 @@ cleanup() {
 trap cleanup TERM INT EXIT
 
 cd "$LMSTUDIO_ROOT"
-echo "[gbv] starting bundled LM Studio daemon (port $LMSTUDIO_PORT) ..."
-./llmster --start-timestamp "$(date +%s%N)" >> /app/logs/lmstudio-daemon.log 2>&1 &
+# Remove stale readiness markers left by an unclean stop so we wait for this daemon.
+rm -f "$HOME/.lmstudio/.ready-"* 2>/dev/null || true
+echo "[gbv] starting bundled LM Studio daemon (port $LMSTUDIO_PORT, $([ "$USE_CUDA" = "1" ] && echo CUDA || echo CPU)) ..."
+LLMSTER_ARGS=(--start-timestamp "$(date +%s%N)")
+if [ "$USE_CUDA" = "1" ]; then
+  LLMSTER_ARGS=(--docker-compatible-platforms cuda "${LLMSTER_ARGS[@]}")
+fi
+./llmster "${LLMSTER_ARGS[@]}" >> /app/logs/lmstudio-daemon.log 2>&1 &
 LLMSTER_PID=$!
 
 ready=0
@@ -123,7 +168,49 @@ if [ "$ready" != "1" ]; then
   exit 1
 fi
 
-echo "[gbv] starting LM Studio server on 127.0.0.1:$LMSTUDIO_PORT ..."
+# ------------------------------------------------------------------ CUDA runtime
+# Installed on demand and kept in the persistent volume so later starts are offline.
+CUDA_RUNTIME_EXT="${GBV_CUDA_RUNTIME:-llama.cpp-linux-x86_64-nvidia-cuda12-avx2@2.87.1}"
+CUDA_RUNTIME_BASE="${CUDA_RUNTIME_EXT%%@*}"
+if [ "$USE_CUDA" = "1" ]; then
+  if ! compgen -G "$HOME/.lmstudio/extensions/backends/${CUDA_RUNTIME_BASE}-*" >/dev/null; then
+    echo "[gbv] installing LM Studio CUDA 12 runtime extension ($CUDA_RUNTIME_EXT, ~780 MB) ..."
+    if ./.bundle/lms runtime get "$CUDA_RUNTIME_EXT" --yes --allow-incompatible >> /app/logs/lmstudio-runtime.log 2>&1; then
+      echo "[gbv] CUDA runtime extension installed"
+    else
+      echo "[gbv] WARNING: CUDA runtime installation failed (see /app/logs/lmstudio-runtime.log)" >&2
+      if [ "$GPU_MODE" = "cuda" ]; then
+        tail -30 /app/logs/lmstudio-runtime.log >&2 || true
+        exit 1
+      fi
+      echo "[gbv] continuing with the bundled CPU runtime" >&2
+      USE_CUDA=0
+    fi
+  fi
+
+  if [ "$USE_CUDA" = "1" ]; then
+    cuda_dir="$(compgen -G "$HOME/.lmstudio/extensions/backends/${CUDA_RUNTIME_BASE}-*" | head -1 || true)"
+    if [ -n "$cuda_dir" ]; then
+      cuda_alias="${CUDA_RUNTIME_BASE}@${cuda_dir##*-}"
+      if ./.bundle/lms runtime select "$cuda_alias" >> /app/logs/lmstudio-runtime.log 2>&1; then
+        echo "[gbv] LM Studio runtime selected: $cuda_alias"
+      else
+        echo "[gbv] WARNING: could not select CUDA runtime $cuda_alias (see /app/logs/lmstudio-runtime.log)" >&2
+        if [ "$GPU_MODE" = "cuda" ]; then
+          tail -30 /app/logs/lmstudio-runtime.log >&2 || true
+          exit 1
+        fi
+        USE_CUDA=0
+      fi
+    else
+      echo "[gbv] WARNING: CUDA runtime extension is missing after install" >&2
+      if [ "$GPU_MODE" = "cuda" ]; then exit 1; fi
+      USE_CUDA=0
+    fi
+  fi
+fi
+
+echo "[gbv] starting LM Studio server on 127.0.0.1:$LMSTUDIO_PORT (runtime: $([ "$USE_CUDA" = "1" ] && echo CUDA || echo CPU)) ..."
 if ! ./.bundle/lms server start --port "$LMSTUDIO_PORT" --quiet >> /app/logs/lmstudio-server.log 2>&1; then
   echo "[gbv] LM Studio server failed to start" >&2
   tail -30 /app/logs/lmstudio-server.log >&2 || true

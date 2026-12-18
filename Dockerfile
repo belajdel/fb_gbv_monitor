@@ -3,8 +3,12 @@
 # Bundles the Streamlit app, Chromium, the fast Darija/MSA GBV classifier and
 # the headless LM Studio engine. The Fanar-1-9B-Instruct GGUF (~5.4 GB) is
 # downloaded on first container start (not baked into the image) into the
-# mounted /data/models volume and checksum-verified. Nothing leaves the
-# container/host (no cloud API, no telemetry).
+# mounted /data/models volume and checksum-verified. On an NVIDIA GPU host
+# (run with `--gpus all`, requires NVIDIA driver + Container Toolkit) the
+# LM Studio CUDA 12 runtime extension (~780 MB) is installed on first start into
+# /data and selected for GPU inference; hosts without a GPU transparently fall
+# back to the bundled CPU runtime. Nothing leaves the container/host (no cloud
+# API, no telemetry).
 # syntax=docker/dockerfile:1
 
 ARG LMSTUDIO_IMAGE=lmstudio/llmster-preview:cpu
