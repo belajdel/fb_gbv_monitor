@@ -26,9 +26,15 @@ the GPU, installs the LM Studio CUDA runtime extension on first start (~780 MB, 
 `./data`) and selects it automatically. Host requirements: an NVIDIA RTX GPU, a CUDA 12.4+
 driver (Linux driver 550+), and the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)
-configured for Docker. Without a GPU visible the same image falls back to its bundled CPU
-runtime (`GBV_GPU=auto` is the default; use `GBV_GPU=cuda` to require GPU or `GBV_GPU=cpu` to
-force CPU).
+configured for Docker. The entrypoint adds LM Studio's CUDA vendor libraries to
+`LD_LIBRARY_PATH`, then runs an `ldd` pre-flight check on the CUDA `llama-server` binary
+before selecting it. If required libraries (especially the host driver's `libcuda.so.1`)
+are missing, it logs the missing `.so` files and automatically falls back to the bundled
+CPU runtime instead of failing later with `exitCode=127` on model load. Without a GPU
+visible the same image falls back to its bundled CPU runtime (`GBV_GPU=auto` is the default;
+use `GBV_GPU=cuda` to request GPU or `GBV_GPU=cpu` to force CPU). Extra CUDA/driver library
+directories (e.g. mounted host libs) can be passed via `GBV_CUDA_LIB_DIRS=/path/a:/path/b`;
+set `GBV_CUDA_STRICT=1` to fail instead of falling back when CUDA is unusable.
 
 From the project folder (GPU reserved by `docker-compose.yml`):
 ```bash
@@ -67,6 +73,46 @@ docker run --rm --gpus all -p 8501:8501 -v ./data:/data -v ./output:/app/output 
 The first run downloads the model into `./data/models/` and, on GPU hosts, the CUDA runtime
 extension into `./data/.lmstudio/` (needs internet once; ~11 GB free disk total for the model
 + extracted layers). After that it runs offline.
+
+### Google Colab with `udocker` (no `dockerd`)
+Colab blocks `dockerd`, so this image is often run with `udocker`. A GPU runtime needs the
+host NVIDIA driver library (`libcuda.so.1`) visible inside the container; LM Studio's own
+CUDA vendor libraries (`libcudart`, `libcublas`, `libcublasLt`) are installed under
+`/data/.lmstudio/extensions/backends/vendor/` and added to `LD_LIBRARY_PATH` by the
+entrypoint. If no driver libs are exposed, the entrypoint's `ldd` pre-flight check falls
+back to CPU automatically.
+
+On the Colab host, check what is available:
+```bash
+nvidia-smi -L
+ldconfig -p | grep -E 'libcuda\.so\.1|libcudart\.so\.12' || true
+```
+Expose the host CUDA/driver libraries in `udocker` (paths vary by Colab image; adapt
+`HOST_CUDA_LIB` to the directory printed by `ldconfig -p` above):
+```bash
+HOST_CUDA_LIB=$(dirname "$(ldconfig -p | awk '/libcuda\.so\.1/{print $NF; exit}')")
+# Ask udocker to set up NVIDIA libraries when supported:
+udocker setup --nvidia <container-id>   # or <container-name>
+# Run your existing udocker container with host CUDA toolkit + driver library mounted read-only:
+udocker run --nvidia \
+  --volume /usr/local/cuda:/usr/local/cuda:ro \
+  --volume "$HOST_CUDA_LIB:$HOST_CUDA_LIB:ro" \
+  --volume /content/gbv-data:/data \
+  -e GBV_CUDA_LIB_DIRS="/usr/local/cuda/lib64:$HOST_CUDA_LIB" \
+  -e PLAYWRIGHT_BROWSERS_PATH=/data/.cache/ms-playwright \
+  <container-name>
+```
+If `/usr/local/cuda/lib64/libcudart.so.12` is missing on the host, the vendor libraries in
+`/data/.lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1` are already
+picked up automatically; only `libcuda.so.1` must come from the host driver. You can also
+pass additional directories with `GBV_CUDA_LIB_DIRS` (colon- or space-separated).
+When CUDA remains unavailable in `udocker`, simply use CPU inference (automatic fallback,
+or force with `GBV_GPU=cpu`), or require GPU with `GBV_CUDA_STRICT=1`.
+
+Playwright Chromium is baked into the image at `/root/.cache/ms-playwright` and the
+entrypoint also links/uses `/data/.cache/ms-playwright` when present (persistent across
+`udocker` runs if you installed browsers there); set `PLAYWRIGHT_BROWSERS_PATH` to either
+directory if you launch Python manually outside the entrypoint.
 
 ## Run it as ONE self-contained Linux executable (no Docker, no Python)
 `packaging/build_linux.sh` assembles a portable Linux x86_64 bundle containing the

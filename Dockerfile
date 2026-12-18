@@ -6,9 +6,11 @@
 # mounted /data/models volume and checksum-verified. On an NVIDIA GPU host
 # (run with `--gpus all`, requires NVIDIA driver + Container Toolkit) the
 # LM Studio CUDA 12 runtime extension (~780 MB) is installed on first start into
-# /data and selected for GPU inference; hosts without a GPU transparently fall
-# back to the bundled CPU runtime. Nothing leaves the container/host (no cloud
-# API, no telemetry).
+# /data and selected for GPU inference; an ldd pre-flight check verifies vendor
+# + host driver libraries before use and falls back to the bundled CPU runtime
+# when they are unavailable (e.g. udocker/Colab without host driver mounts).
+# Hosts without a GPU transparently fall back to the bundled CPU runtime.
+# Nothing leaves the container/host (no cloud API, no telemetry).
 # syntax=docker/dockerfile:1
 
 ARG LMSTUDIO_IMAGE=lmstudio/llmster-preview:cpu
@@ -59,7 +61,8 @@ RUN chmod +x /app/docker-entrypoint.sh \
 
 # Playwright browsers were installed under /root/.cache during the build;
 # HOME becomes /data at runtime for persistent LM Studio state, so point
-# Playwright at the baked browser directory explicitly.
+# Playwright at the baked browser directory explicitly. docker-entrypoint.sh
+# also keeps /data/.cache/ms-playwright working for udocker/Colab runs.
 ENV HOME=/data \
     PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 

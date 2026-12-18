@@ -15,6 +15,83 @@ MODEL_FILE="${GBV_MODEL_FILE:-Fanar-1-9B-Instruct-Q4_K_M.gguf}"
 MODEL_URL="${GBV_MODEL_URL:-https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}}"
 MODEL_SHA256="${GBV_MODEL_SHA256:-e63c9bc654aa9ae1ecb6ea471ebe522513e22e2cb971c71bb612adf3f554eb7f}"
 
+# ---------------------------------------------------------------- Playwright path
+# Browsers are baked into /root/.cache/ms-playwright in the image. In udocker or
+# sourced runs a persistent copy may live under $HOME/.cache/ms-playwright
+# (/data/.cache/ms-playwright). Point Playwright at whichever exists and keep
+# the /data path available when the baked browser is present.
+if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] || [ ! -d "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+  for pw_dir in /root/.cache/ms-playwright "$HOME/.cache/ms-playwright" /content/.cache/ms-playwright /opt/ms-playwright; do
+    if [ -d "$pw_dir" ] && compgen -G "$pw_dir/chromium*" >/dev/null; then
+      export PLAYWRIGHT_BROWSERS_PATH="$pw_dir"
+      break
+    fi
+  done
+fi
+if [ -d /root/.cache/ms-playwright ] && [ ! -e "$HOME/.cache/ms-playwright" ]; then
+  mkdir -p "$HOME/.cache" 2>/dev/null || true
+  ln -s /root/.cache/ms-playwright "$HOME/.cache/ms-playwright" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------- CUDA library path
+# LM Studio's CUDA runtime extension stores libcudart/libcublas/libcublasLt in
+# $HOME/.lmstudio/extensions/backends/vendor/. The daemon spawns llama-server
+# with its own inherited environment, so put the vendor dir (and any host
+# driver/CUDA dirs exposed to udocker) on LD_LIBRARY_PATH before starting it.
+CUDA_LIB_PATH=""
+add_cuda_dir() {
+  [ -n "${1:-}" ] || return 0
+  case ":$CUDA_LIB_PATH:" in
+    *":$1:"*) return 0 ;;
+  esac
+  CUDA_LIB_PATH="${CUDA_LIB_PATH:+$CUDA_LIB_PATH:}$1"
+}
+
+# Known vendor dir for the pinned CUDA 12 extension: may not exist yet on the
+# first GPU start, but adding it now means children spawned after the runtime
+# download inherit a working LD_LIBRARY_PATH.
+add_cuda_dir "$HOME/.lmstudio/extensions/backends/vendor/linux-llama-cuda12-vendor-v1"
+if [ -d "$HOME/.lmstudio/extensions/backends/vendor" ]; then
+  for vdir in "$HOME/.lmstudio/extensions/backends/vendor"/*; do
+    [ -d "$vdir" ] && add_cuda_dir "$vdir"
+  done
+fi
+
+# Extra directories supplied by the operator (colon- or space-separated), e.g.
+# udocker/Colab host driver libraries mounted into the container.
+if [ -n "${GBV_CUDA_LIB_DIRS:-}" ]; then
+  for _cuda_dir in $(printf '%s' "$GBV_CUDA_LIB_DIRS" | tr ':' ' '); do
+    [ -d "$_cuda_dir" ] && add_cuda_dir "$_cuda_dir"
+  done
+fi
+
+# Common NVIDIA driver / CUDA locations; only include dirs with relevant libs
+# so we never shadow the bundled CPU runtime libraries.
+for _cuda_dir in \
+  /usr/local/cuda/lib64 \
+  /usr/local/cuda/compat \
+  /usr/local/cuda/targets/x86_64-linux/lib \
+  /usr/local/nvidia/lib64 \
+  /usr/local/nvidia/lib \
+  /usr/lib64-nvidia \
+  /usr/lib/x86_64-linux-gnu \
+  /usr/lib64 \
+  /usr/lib
+do
+  [ -d "$_cuda_dir" ] || continue
+  if compgen -G "$_cuda_dir/libcuda.so*" >/dev/null \
+     || compgen -G "$_cuda_dir/libcudart.so*" >/dev/null \
+     || compgen -G "$_cuda_dir/libcublas.so*" >/dev/null; then
+    add_cuda_dir "$_cuda_dir"
+  fi
+done
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+  for _cuda_dir in $(printf '%s' "$LD_LIBRARY_PATH" | tr ':' ' '); do
+    [ -d "$_cuda_dir" ] && add_cuda_dir "$_cuda_dir"
+  done
+fi
+unset _cuda_dir
+
 # ---------------------------------------------------------------- GPU selection
 # GBV_GPU=auto (default) uses CUDA when an NVIDIA GPU is visible, cuda forces it,
 # cpu forces the bundled CPU runtime. The CUDA 12 runtime extension is downloaded
@@ -34,6 +111,10 @@ have_nvidia_gpu() {
     return 0
   fi
   [ -e /dev/nvidia0 ] && return 0
+  local d
+  for d in $(printf '%s' "$CUDA_LIB_PATH" | tr ':' ' ') $(printf '%s' "${LD_LIBRARY_PATH:-}" | tr ':' ' '); do
+    [ -n "$d" ] && [ -e "$d/libcuda.so.1" ] && return 0
+  done
   ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1' && return 0
   return 1
 }
@@ -44,11 +125,21 @@ if [ "$GPU_MODE" = "cuda" ]; then
 elif [ "$GPU_MODE" = "auto" ] && have_nvidia_gpu; then
   USE_CUDA=1
 fi
+TRIED_CUDA="$USE_CUDA"
 
 if [ "$USE_CUDA" = "1" ]; then
   echo "[gbv] NVIDIA GPU enabled — using CUDA inference"
   if ! have_nvidia_gpu; then
     echo "[gbv] WARNING: GBV_GPU=cuda but no NVIDIA GPU/driver is visible; pass --gpus all" >&2
+  fi
+  # Inherited by llmster and every llama-server it spawns.
+  if [ -n "$CUDA_LIB_PATH" ]; then
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+      export LD_LIBRARY_PATH="$CUDA_LIB_PATH:$LD_LIBRARY_PATH"
+    else
+      export LD_LIBRARY_PATH="$CUDA_LIB_PATH"
+    fi
+    echo "[gbv] CUDA library path: $LD_LIBRARY_PATH"
   fi
 else
   echo "[gbv] no NVIDIA GPU in use — using CPU inference (pass --gpus all for GPU)"
@@ -138,6 +229,10 @@ cleanup() {
 }
 trap cleanup TERM INT EXIT
 
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+  echo "[gbv] Playwright browsers: $PLAYWRIGHT_BROWSERS_PATH"
+fi
+
 cd "$LMSTUDIO_ROOT"
 # Remove stale readiness markers left by an unclean stop so we wait for this daemon.
 rm -f "$HOME/.lmstudio/.ready-"* 2>/dev/null || true
@@ -172,6 +267,40 @@ fi
 # Installed on demand and kept in the persistent volume so later starts are offline.
 CUDA_RUNTIME_EXT="${GBV_CUDA_RUNTIME:-llama.cpp-linux-x86_64-nvidia-cuda12-avx2@2.87.1}"
 CUDA_RUNTIME_BASE="${CUDA_RUNTIME_EXT%%@*}"
+
+select_cpu_runtime() {
+  local cpu_dir="" cand base ver alias
+  for cand in "$HOME/.lmstudio/extensions/backends"/llama.cpp-linux-x86_64-avx2-*; do
+    [ -x "$cand/llama-server" ] || continue
+    case "${cand##*/}" in *cuda*|*nvidia*) continue ;; esac
+    cpu_dir="$cand"
+    break
+  done
+  if [ -z "$cpu_dir" ]; then
+    for cand in "$HOME/.lmstudio/extensions/backends"/llama.cpp-*; do
+      [ -x "$cand/llama-server" ] || continue
+      case "${cand##*/}" in *cuda*|*nvidia*) continue ;; esac
+      cpu_dir="$cand"
+      break
+    done
+  fi
+  if [ -z "$cpu_dir" ]; then
+    echo "[gbv] ERROR: no bundled CPU llama.cpp runtime found under $HOME/.lmstudio/extensions/backends" >&2
+    return 1
+  fi
+  base="$(basename "$cpu_dir")"
+  ver="${base##*-}"
+  base="${base%-*}"
+  alias="${base}@${ver}"
+  if (cd "$LMSTUDIO_ROOT" && ./.bundle/lms runtime select "$alias" >> /app/logs/lmstudio-runtime.log 2>&1); then
+    echo "[gbv] LM Studio CPU runtime selected: $alias"
+    return 0
+  fi
+  echo "[gbv] ERROR: could not select CPU runtime $alias (see /app/logs/lmstudio-runtime.log)" >&2
+  tail -30 /app/logs/lmstudio-runtime.log >&2 || true
+  return 1
+}
+
 if [ "$USE_CUDA" = "1" ]; then
   if ! compgen -G "$HOME/.lmstudio/extensions/backends/${CUDA_RUNTIME_BASE}-*" >/dev/null; then
     echo "[gbv] installing LM Studio CUDA 12 runtime extension ($CUDA_RUNTIME_EXT, ~780 MB) ..."
@@ -191,15 +320,30 @@ if [ "$USE_CUDA" = "1" ]; then
   if [ "$USE_CUDA" = "1" ]; then
     cuda_dir="$(compgen -G "$HOME/.lmstudio/extensions/backends/${CUDA_RUNTIME_BASE}-*" | head -1 || true)"
     if [ -n "$cuda_dir" ]; then
-      cuda_alias="${CUDA_RUNTIME_BASE}@${cuda_dir##*-}"
-      if ./.bundle/lms runtime select "$cuda_alias" >> /app/logs/lmstudio-runtime.log 2>&1; then
-        echo "[gbv] LM Studio runtime selected: $cuda_alias"
+      # Pre-flight: llama-server spawns as a child of the daemon, so verify it
+      # can actually resolve every shared library (vendor CUDA libs + host
+      # libcuda.so.1) before selecting CUDA. Otherwise model load crashes later
+      # with exitCode=127 (typical inside udocker/Colab without driver libs).
+      cuda_bin="$cuda_dir/llama-server"
+      preflight_err=""
+      if [ ! -x "$cuda_bin" ]; then
+        preflight_err="missing executable: $cuda_bin"
+      elif ! command -v ldd >/dev/null 2>&1; then
+        preflight_err="ldd not available to verify CUDA runtime"
       else
-        echo "[gbv] WARNING: could not select CUDA runtime $cuda_alias (see /app/logs/lmstudio-runtime.log)" >&2
-        if [ "$GPU_MODE" = "cuda" ]; then
-          tail -30 /app/logs/lmstudio-runtime.log >&2 || true
+        preflight_err="$(LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" ldd "$cuda_bin" 2>&1 | grep -E 'not found|error while loading|No such file' || true)"
+      fi
+      if [ -n "$preflight_err" ]; then
+        echo "[gbv] WARNING: CUDA runtime pre-flight check failed:" >&2
+        printf '%s\n' "$preflight_err" | sed 's/^/  /' >&2
+        if printf '%s\n' "$preflight_err" | grep -q 'libcuda\.so\.1'; then
+          echo "[gbv]   libcuda.so.1 comes from the NVIDIA host driver: pass --gpus all with the NVIDIA Container Toolkit, or for udocker/Colab mount the host driver/CUDA library dirs and set GBV_CUDA_LIB_DIRS." >&2
+        fi
+        if [ "${GBV_CUDA_STRICT:-0}" = "1" ]; then
+          echo "[gbv] ERROR: GBV_CUDA_STRICT=1 and the CUDA runtime is not usable" >&2
           exit 1
         fi
+        echo "[gbv] falling back to the bundled CPU runtime" >&2
         USE_CUDA=0
       fi
     else
@@ -207,6 +351,28 @@ if [ "$USE_CUDA" = "1" ]; then
       if [ "$GPU_MODE" = "cuda" ]; then exit 1; fi
       USE_CUDA=0
     fi
+  fi
+
+  if [ "$USE_CUDA" = "1" ]; then
+    cuda_alias="${CUDA_RUNTIME_BASE}@${cuda_dir##*-}"
+    if ./.bundle/lms runtime select "$cuda_alias" >> /app/logs/lmstudio-runtime.log 2>&1; then
+      echo "[gbv] LM Studio runtime selected: $cuda_alias"
+    else
+      echo "[gbv] WARNING: could not select CUDA runtime $cuda_alias (see /app/logs/lmstudio-runtime.log)" >&2
+      if [ "$GPU_MODE" = "cuda" ]; then
+        tail -30 /app/logs/lmstudio-runtime.log >&2 || true
+        exit 1
+      fi
+      USE_CUDA=0
+    fi
+  fi
+fi
+
+# If CUDA was requested/attempted but the runtime is unusable (missing libs in
+# udocker/Colab, download failure, etc.), explicitly select the bundled CPU engine.
+if [ "$TRIED_CUDA" = "1" ] && [ "$USE_CUDA" != "1" ]; then
+  if ! select_cpu_runtime; then
+    exit 1
   fi
 fi
 
